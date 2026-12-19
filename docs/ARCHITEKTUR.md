@@ -58,6 +58,24 @@ flowchart LR
 | Direkt | Zweiter Server im WLAN (Port 47832, HTTPS mit eigenem Zertifikat aus openssl). Er kennt nur die Handyseite und Bild-Uploads unter einem zufälligen Schlüssel. Die übrige App bleibt auf 127.0.0.1 |
 | Notch-Anzeige | Nur `127.0.0.1:47800`. Läuft die Notch nicht, passiert nichts |
 
+### Live-Analyse beim Filmen (`web/spur.js`)
+
+Ein verkleinertes Graubild (192 px lange Seite) wird pro Kamerabild untersucht:
+1. **Ecken:** Shi-Tomasi im 6-px-Raster. Der Anteil der Zellen mit brauchbarer Ecke ist die *Struktur*.
+2. **Verfolgung:** Jeder Punkt wird im nächsten Bild gesucht, erst grob auf halber Auflösung mit der letzten Bewegung als Vorhersage, dann fein. Er gilt als wiedergefunden ab einer Korrelation von 0,7. Der Anteil der wiedergefundenen Punkte ist die *Verfolgung*.
+3. **Netz:** Delaunay-Dreiecke über den Punkten. Lange Kanten fallen weg, sie würden glatte Flächen überspannen. Punkte, die mehrere Bilder überlebt haben, leuchten heller.
+
+Daraus ergibt sich der Zustand:
+
+| Zustand | Bedingung (geglättet) |
+|---|---|
+| zu wenig | Struktur < 0,08 |
+| zu schnell | Verfolgung < 0,45 |
+| gut | sonst |
+
+Eingestellt an einer echten Handyaufnahme, bei der COLMAP in drei Stücke zerfiel: Beide Bruchstellen werden gemeldet, ruhige Stellen nicht.
+Beim direkten Weg rechnet das iPhone und schickt die Punkte im Header `X-Spur` mit jedem Bild. Das Kugel-Fenster bekommt nur etwa 3 Vorschaubilder pro Sekunde, zu wenige zum Verfolgen; es zeichnet deshalb nur, was das iPhone geschickt hat.
+
 ## Warum die 360°-Bilder zerlegt werden
 
 COLMAP rechnet mit normalen Kamerabildern. Deshalb zerlegt Kugel jedes 360°-Bild in einen Ring aus Ansichten mit 90° Blickwinkel.

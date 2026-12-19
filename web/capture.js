@@ -1,5 +1,6 @@
 // Live-Aufnahme im Kugel-Fenster: Vorschau, Quelle (Notch-Kamera oder iPhone direkt), Aufnahmeknopf, Schärfe.
 import qrcode from "/web/vendor/qrcode/qrcode.mjs";
+import { Spur, HINWEIS } from "/web/spur.js";
 
 const $ = (s, el = document) => el.querySelector(s);
 const RATE = 8;            // Bilder je Sekunde aus der Notch-Kamera
@@ -14,6 +15,9 @@ export class CaptureView {
     this.state = null; this.seq = 0; this.best = 0; this.open = false; this.lastResult = undefined;
     this.small = document.createElement("canvas"); this.small.width = 160; this.small.height = 90;
     this.canvas = document.createElement("canvas");
+    this.spur = new Spur();
+    this.lastSpur = 0; this.spurSeq = -1;
+    this.netz = localStorage.getItem("kugel.netz") !== "aus";
   }
 
   show(view, panel) {
@@ -25,6 +29,9 @@ export class CaptureView {
         <div class="cap-frame" id="cap-frame">
           <video id="cap-video" playsinline muted autoplay></video>
           <img id="cap-img" alt="" hidden>
+          <canvas class="cap-net" id="cap-net"></canvas>
+          <div class="cap-warn n-liquid panel" id="cap-warn" hidden></div>
+          <button class="n-ico sm cap-net-btn" id="cap-net-btn" title="Netz über erkannten Stellen ein- oder ausblenden">${this.icon("eye")}</button>
           <div class="cap-empty" id="cap-empty"></div>
           <div class="cap-chip n-liquid panel" id="cap-chip"><span class="dot"></span><span id="cap-chip-t">verbindet …</span></div>
           <div class="busy n-liquid panel" id="cap-saving" hidden><div class="what">Aufnahme wird gespeichert</div><div class="how">Bilder werden zu einem Video</div><div class="track"><i></i></div></div>
@@ -33,7 +40,7 @@ export class CaptureView {
           <div class="cap-stat"><span class="n-eyebrow">Bilder</span><b id="cap-n">0</b></div>
           <div class="cap-stat"><span class="n-eyebrow">Dauer</span><b id="cap-t">0:00</b></div>
           <button class="cap-rec" id="cap-rec" title="Aufnahme starten"><i></i></button>
-          <div class="cap-stat wide"><span class="n-eyebrow">Schärfe</span><span class="cap-sharp" id="cap-sharp"><i></i></span><span class="cap-hint" id="cap-hint"></span></div>
+          <div class="cap-stat wide"><span class="cap-meters"><span><span class="n-eyebrow">Halt</span><span class="cap-sharp" id="cap-halt" title="Wie gut Kugel das Bild verfolgen kann"><i></i></span></span><span><span class="n-eyebrow">Schärfe</span><span class="cap-sharp" id="cap-sharp"><i></i></span></span></span><span class="cap-hint" id="cap-hint"></span></div>
           <button class="n-ico sm" id="cap-discard" title="Aufnahme verwerfen" hidden>${this.icon("trash")}</button>
         </div>
       </div>`;
@@ -48,6 +55,13 @@ export class CaptureView {
     $("#cap-src").onclick = (e) => { const b = e.target.closest("button[data-s]"); if (b) this.setSource(b.dataset.s); };
     $("#cap-rec").onclick = () => this.toggle();
     $("#cap-discard").onclick = () => this.discard();
+    $("#cap-net-btn").onclick = () => {
+      this.netz = !this.netz;
+      localStorage.setItem("kugel.netz", this.netz ? "an" : "aus");
+      $("#cap-net-btn").classList.toggle("active", this.netz);
+      if (!this.netz) this.drawNet();
+    };
+    $("#cap-net-btn").classList.toggle("active", this.netz);
     this.setSource(this.src);
     this.timer = setInterval(() => this.poll(), 400);
     this.poll();
@@ -67,6 +81,7 @@ export class CaptureView {
   // ---------- Quelle ----------
   async setSource(s) {
     this.src = s;
+    this.spur.reset();
     localStorage.setItem("kugel.quelle", s);
     for (const b of $("#cap-src").children) b.classList.toggle("active", b.dataset.s === s);
     const body = $("#cap-src-body");
@@ -107,6 +122,7 @@ export class CaptureView {
 
   async openCam(id) {
     this.stopCam();
+    this.spur.reset();
     const empty = $("#cap-empty");
     try {
       // erst Erlaubnis, dann sind die Namen der Kameras lesbar und „Notch iPhone“ lässt sich finden
@@ -148,6 +164,7 @@ export class CaptureView {
           const seq = +r.headers.get("X-Bild");
           if (seq !== this.seq) {
             this.seq = seq;
+            this.phoneSpur = r.headers.get("X-Spur");
             const url = URL.createObjectURL(await r.blob());
             const img = $("#cap-img");
             img.onload = () => { URL.revokeObjectURL(url); $("#cap-empty").hidden = true; };
@@ -249,8 +266,25 @@ export class CaptureView {
       const rel = this.best ? Math.min(1, sh / this.best) : 0;
       $("#cap-sharp i").style.width = `${Math.round(rel * 100)}%`;
       $("#cap-sharp").classList.toggle("low", rel < 0.45);
+      // Spur: Punkte verfolgen und Netz zeichnen (Video etwa 10-mal je Sekunde, iPhone-Bilder bei jedem neuen)
+      const now0 = performance.now();
+      const fresh = this.src === "notch" ? now0 - this.lastSpur > 100 : this.seq !== this.spurSeq;
+      if (fresh) {
+        this.lastSpur = now0; this.spurSeq = this.seq;
+        // iPhone direkt: das iPhone sieht jedes Kamerabild und rechnet selbst, hier nur übernehmen
+        if (this.src === "notch") this.spur.analyse(el, el.videoWidth, el.videoHeight);
+        else if (!(this.phoneSpur && this.spur.uebernehme(this.phoneSpur))) this.spur.analyse(el, el.naturalWidth, el.naturalHeight);
+        this.drawNet();
+      }
+      const z = this.spur.zustand, bad = z === "wenig" || z === "schnell";
+      $("#cap-halt i").style.width = `${Math.round(this.spur.halt * 100)}%`;
+      $("#cap-halt").classList.toggle("low", bad);
+      const warn = $("#cap-warn");
+      warn.hidden = !bad;
+      if (bad) warn.textContent = HINWEIS[z];
       if (!this.state?.abgelehnt) {
-        $("#cap-hint").textContent = this.state?.aktiv ? (rel < 0.45 ? "Langsamer, die Bilder verwischen" : "Gut so") : "";
+        $("#cap-hint").textContent = bad ? (z === "wenig" ? "Wenig Struktur im Bild" : "Zu schnell")
+          : rel < 0.45 ? "Langsamer, die Bilder verwischen" : this.state?.aktiv ? "Gut so" : "";
       }
       // Notch-Kamera: Bilder selbst an Kugel schicken, solange diese Aufnahme läuft
       const now = performance.now();
@@ -260,6 +294,19 @@ export class CaptureView {
       }
     }
     requestAnimationFrame(() => this.loop());
+  }
+
+  drawNet() {
+    const c = $("#cap-net");
+    if (!c) return;
+    const r = c.getBoundingClientRect(), dpr = devicePixelRatio || 1;
+    if (c.width !== Math.round(r.width * dpr) || c.height !== Math.round(r.height * dpr)) {
+      c.width = Math.round(r.width * dpr); c.height = Math.round(r.height * dpr);
+    }
+    const ctx = c.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (this.netz) this.spur.zeichne(ctx, r.width, r.height, "contain");
+    else ctx.clearRect(0, 0, r.width, r.height);
   }
 
   async sendFrame(video) {

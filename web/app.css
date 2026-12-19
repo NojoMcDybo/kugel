@@ -204,3 +204,14 @@ svg[data-icon] { width: 16px; height: 16px; flex: none; }
 .cap-tips b { color: var(--n-ink); font-weight: 600; }
 
 .overlay-info .small.warn { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--n-line, rgba(255,255,255,.1)); color: var(--n-warn, #ffcf6b); max-width: 460px; }
+
+/* Spur: Netz über erkannten Stellen und Warnung, wenn Kugel den Halt verliert */
+.cap-net { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.cap-net-btn { position: absolute; right: 12px; top: 12px; }
+.cap-net-btn.active { color: var(--n-accent); }
+.cap-warn { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); width: max-content; max-width: min(520px, 86%); padding: 10px 16px;
+  border-radius: 14px; font-size: 13px; line-height: 1.4; text-align: center; color: var(--n-warn); animation: cap-warn-in .3s var(--n-ease); }
+@keyframes cap-warn-in { from { opacity: 0; transform: translate(-50%, 6px); } }
+.cap-meters { display: flex; gap: 18px; }
+.cap-meters > span { flex: 1; display: flex; flex-direction: column; gap: 3px; max-width: 160px; }
+.cap-meters .cap-sharp { margin-top: 4px; }

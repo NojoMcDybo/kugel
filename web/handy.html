@@ -13,6 +13,14 @@
   * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
   html, body { margin:0; height:100%; background:#000; color:var(--ink); overflow:hidden; }
   video { position:fixed; inset:0; width:100%; height:100%; object-fit:cover; background:#000; }
+  #net { position:fixed; inset:0; width:100%; height:100%; pointer-events:none; }
+  .warn-card { position:fixed; left:16px; right:16px; top:calc(env(safe-area-inset-top) + 64px); padding:12px 14px; border-radius:16px;
+               font-size:14px; line-height:1.4; color:#ffb340; text-align:center; }
+  .side.on { color:var(--accent); }
+  .halt { width:180px; height:3px; border-radius:2px; background:rgba(255,255,255,.14); overflow:hidden; }
+  .halt i { display:block; height:100%; width:0; background:var(--accent); transition:width .2s var(--ease), background .2s; }
+  .halt.low i { background:#ffb340; }
+  .meters { display:flex; flex-direction:column; gap:6px; align-items:center; font-size:10px; color:var(--faint); letter-spacing:.06em; text-transform:uppercase; }
   .glass { background:var(--glass); -webkit-backdrop-filter:blur(18px) saturate(170%); backdrop-filter:blur(18px) saturate(170%);
            box-shadow:inset 0 1px 0 rgba(255,255,255,.16), inset 0 0 0 1px rgba(255,255,255,.08); }
   .top { position:fixed; top:calc(env(safe-area-inset-top) + 10px); left:12px; right:12px; display:flex; gap:8px; align-items:center;
@@ -48,15 +56,17 @@
 </head>
 <body>
 <video id="v" playsinline muted autoplay></video>
+<canvas id="net"></canvas>
+<div class="warn-card glass" id="warn" hidden></div>
 <div class="top glass"><span class="dot" id="dot"></span><b>Kugel</b><span id="lens"></span><span class="st" id="st">verbindet …</span></div>
 <div class="bottom">
   <div class="hint" id="hint">Langsam gehen, Handy quer halten, Raum ruhig abschwenken</div>
-  <div class="sharp" id="sharp" title="Schärfe"><i></i></div>
+  <div class="meters"><div class="halt" id="halt" title="Halt: wie gut Kugel das Bild verfolgen kann"><i></i></div><div class="sharp" id="sharp" title="Schärfe"><i></i></div></div>
   <div class="stats"><span class="pill glass"><b id="n">0</b> Bilder</span><span class="pill glass" id="t">0:00</span></div>
   <div class="row">
     <button class="side glass" id="flip" aria-label="Objektiv wechseln"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h3l2-2h6l2 2h3v11H4z"/><path d="M9.5 12.5a3 3 0 0 1 5-1.5M14.5 14.5a3 3 0 0 1-5 1.5"/><path d="M14.5 9.5v2h-2M9.5 17.5v-2h2"/></svg></button>
     <button class="rec" id="rec" aria-label="Aufnahme starten"><i></i></button>
-    <span class="side" aria-hidden="true"></span>
+    <button class="side glass on" id="netbtn" aria-label="Netz ein- oder ausblenden"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M4 18 9 5l6 9 5-8M4 18h16M9 5l11 1M15 14 4 18m11-4 5 4"/></svg></button>
   </div>
 </div>
 <div class="start" id="start">
@@ -67,8 +77,11 @@
     <p class="err" id="err" hidden></p>
   </div>
 </div>
-<script>
+<script type="module">
+import { Spur, HINWEIS } from "./spur.js";
 const $ = (s) => document.querySelector(s);
+const spur = new Spur();
+let netz = localStorage.getItem("kugel.netz") !== "aus", lastSpur = 0;
 const client = Math.random().toString(36).slice(2, 10);
 const RATE = 6;          // Bilder je Sekunde an den PC
 const QUALITY = 0.9;
@@ -84,6 +97,7 @@ async function openCam() {
     ...(id ? { deviceId: { exact: id } } : { facingMode: "environment" }),
     width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } } });
   track = stream.getVideoTracks()[0];
+  spur.reset();
   $("#v").srcObject = stream;
   await $("#v").play();
   const s = track.getSettings();
@@ -131,7 +145,7 @@ async function send() {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 4000);
   try {
-    const r = await fetch(`bild?c=${client}`, { method: "POST", body: blob, signal: ctl.signal });
+    const r = await fetch(`bild?c=${client}`, { method: "POST", body: blob, signal: ctl.signal, headers: { "X-Spur": spur.daten() } });
     const j = await r.json();
     show(j);
   } catch { $("#st").textContent = "PC antwortet nicht"; $("#dot").className = "dot"; }
@@ -159,9 +173,21 @@ function loop() {
   const rel = best ? sh / best : 0;
   $("#sharp i").style.width = `${Math.round(Math.min(1, rel) * 100)}%`;
   $("#sharp").classList.toggle("low", rel < 0.45);
+  // Spur: Punkte verfolgen, Netz zeichnen, warnen wenn Kugel den Halt verliert
+  const v = $("#v");
+  if (v.videoWidth && now - lastSpur > 90) {
+    lastSpur = now;
+    spur.analyse(v, v.videoWidth, v.videoHeight);
+    drawNet();
+  }
+  const z = spur.zustand, bad = z === "wenig" || z === "schnell";
+  $("#halt i").style.width = `${Math.round(spur.halt * 100)}%`;
+  $("#halt").classList.toggle("low", bad);
+  $("#warn").hidden = !bad;
+  if (bad) $("#warn").textContent = HINWEIS[z];
   if (!$("#hint").classList.contains("warn") || !active) {
-    $("#hint").classList.toggle("warn", active && rel < 0.45);
-    $("#hint").textContent = active ? (rel < 0.45 ? "Etwas langsamer, die Bilder verwischen" : "Gut so, weiter langsam gehen")
+    $("#hint").classList.toggle("warn", active && (rel < 0.45 || bad));
+    $("#hint").textContent = bad ? "" : active ? (rel < 0.45 ? "Etwas langsamer, die Bilder verwischen" : "Gut so, weiter langsam gehen")
       : "Langsam gehen, Handy quer halten, Raum ruhig abschwenken";
   }
   if (started) {
@@ -172,6 +198,14 @@ function loop() {
   requestAnimationFrame(loop);
 }
 
+function drawNet() {
+  const c = $("#net"), dpr = devicePixelRatio || 1, w = innerWidth, h = innerHeight;
+  if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
+  const ctx = c.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (netz) spur.zeichne(ctx, w, h, "cover"); else ctx.clearRect(0, 0, w, h);
+}
+
 async function control(aktion) {
   const r = await fetch(`steuern?c=${client}`, { method: "POST", body: JSON.stringify({ aktion }) });
   show(await r.json().catch(() => ({})));
@@ -180,6 +214,8 @@ async function control(aktion) {
 $("#go").onclick = begin;
 $("#rec").onclick = () => control(active ? "stopp" : "start");
 $("#flip").onclick = async () => { camIdx = (camIdx + 1) % cams.length; await openCam(); };
+$("#netbtn").classList.toggle("on", netz);
+$("#netbtn").onclick = () => { netz = !netz; localStorage.setItem("kugel.netz", netz ? "an" : "aus"); $("#netbtn").classList.toggle("on", netz); drawNet(); };
 document.addEventListener("visibilitychange", async () => {
   if (!document.hidden && !wake) try { wake = await navigator.wakeLock?.request("screen"); } catch {}
 });

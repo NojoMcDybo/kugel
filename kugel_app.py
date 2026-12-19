@@ -251,13 +251,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({**cap.state(), "notch": notch.available(), "letzte": last_capture})
             if parts == ["api", "aufnahme", "vorschau"]:
                 after = int((dict(q.split("=", 1) for q in url.query.split("&") if "=" in q)).get("nach", 0) or 0)
-                seq, jpeg = cap.latest(after)
+                seq, jpeg, spur = cap.latest(after)
                 if not jpeg:
                     return self._json({"fehler": "noch kein Bild"}, 404)
                 self.send_response(200)
                 self.send_header("Content-Type", "image/jpeg")
                 self.send_header("Content-Length", str(len(jpeg)))
                 self.send_header("X-Bild", str(seq))
+                if spur:
+                    self.send_header("X-Spur", spur)
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 return self.wfile.write(jpeg)
@@ -273,7 +275,7 @@ class Handler(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length") or 0)
             if n > capture.MAX_FRAME:
                 return self._json({"fehler": "zu groß"}, 413)
-            return self._json(cap.frame(self.rfile.read(n), "fenster", "Kamera am PC"))
+            return self._json(cap.frame(self.rfile.read(n), "fenster", "Kamera am PC", self.headers.get("X-Spur") or ""))
         body = self._body()
         p = projects.get(parts[2]) if len(parts) >= 3 else None
         try:
@@ -294,7 +296,9 @@ class Handler(BaseHTTPRequestHandler):
                 cap.discard()
                 return self._json({"ok": True})
             if parts == ["api", "handy", "an"]:
-                return self._json(cap.lan_start((WEB / "handy.html").read_text(encoding="utf-8")))
+                return self._json(cap.lan_start({
+                    "": ((WEB / "handy.html").read_text(encoding="utf-8"), "text/html; charset=utf-8"),
+                    "spur.js": ((WEB / "spur.js").read_text(encoding="utf-8"), "text/javascript; charset=utf-8")}))
             if parts == ["api", "handy", "aus"]:
                 cap.lan_stop()
                 return self._json({"ok": True})

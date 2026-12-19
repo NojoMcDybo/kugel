@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>Kugel · Spur prüfen</title>
+<style>
+  body { margin: 0; background: #111; color: #eee; font: 13px system-ui, sans-serif; }
+  .wrap { position: relative; width: 960px; aspect-ratio: 16/9; margin: 16px; background: #000; }
+  video, canvas.ov { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+  #info { margin: 0 16px; font-variant-numeric: tabular-nums; }
+  #plot { margin: 8px 16px; background: #1b1b1d; }
+</style>
+</head>
+<body>
+<!-- Entwicklerseite: spielt ein Video Bild für Bild durch die Live-Analyse (web/spur.js) und zeichnet
+     Struktur, Verfolgung und Zustand über die Zeit auf. Aufruf: /web/spur-pruefen.html?video=<URL>&fps=8
+     Mit &senden=1 gehen Bild und Analyse wie vom iPhone an Kugel (Vorschau im Aufnahmefenster). -->
+<div class="wrap"><video id="v" muted playsinline></video><canvas class="ov" id="ov"></canvas></div>
+<div id="info">lädt …</div>
+<canvas id="plot" width="960" height="160"></canvas>
+<script type="module">
+import { Spur } from "/web/spur.js";
+const q = new URLSearchParams(location.search);
+const fps = +(q.get("fps") || 8);
+const v = document.getElementById("v"), ov = document.getElementById("ov");
+const spur = new Spur();
+const verlauf = [];
+window.ergebnis = { fertig: false, verlauf };
+
+const blob = await (await fetch(q.get("video"))).blob();
+v.src = URL.createObjectURL(blob);
+await new Promise((r) => (v.onloadeddata = r));
+const box = ov.getBoundingClientRect();
+ov.width = box.width * devicePixelRatio; ov.height = box.height * devicePixelRatio;
+const ctx = ov.getContext("2d");
+ctx.scale(devicePixelRatio, devicePixelRatio);
+const ms = [];
+for (let t = 0; t < v.duration; t += 1 / fps) {
+  v.currentTime = t;
+  await new Promise((r) => (v.onseeked = r));
+  const t0 = performance.now();
+  spur.analyse(v, v.videoWidth, v.videoHeight);
+  ms.push(performance.now() - t0);
+  spur.zeichne(ctx, box.width, box.height, "contain");
+  verlauf.push({ t: +t.toFixed(2), s: +spur.rohStruktur.toFixed(2), f: +spur.rohVerfolgt.toFixed(2), z: spur.zustand, n: spur.punkte.length,
+                 flow: spur.flow.map((x) => +x.toFixed(1)) });
+  document.getElementById("info").textContent = `${t.toFixed(1)} s · ${spur.zustand} · Struktur ${spur.struktur.toFixed(2)} · verfolgt ${spur.verfolgt.toFixed(2)} · ${spur.punkte.length} Punkte`;
+  if (q.get("senden")) {
+    // spielt ein iPhone nach: Bild samt Analyse an Kugel schicken (erscheint im Aufnahmefenster als Vorschau)
+    const c = document.createElement("canvas"); c.width = v.videoWidth; c.height = v.videoHeight;
+    c.getContext("2d").drawImage(v, 0, 0);
+    const b = await new Promise((r) => c.toBlob(r, "image/jpeg", 0.85));
+    fetch("/api/aufnahme/bild", { method: "POST", body: b, headers: { "X-Spur": spur.daten() } });
+  }
+  if (q.get("langsam") || q.get("senden")) await new Promise((r) => setTimeout(r, 1000 / fps));
+}
+ms.sort((a, b) => a - b);
+window.ergebnis.ms = { median: +ms[ms.length >> 1].toFixed(1), max: +ms[ms.length - 1].toFixed(1) };
+// Verlauf zeichnen: Struktur blau, Verfolgung weiß, Zustand als Farbband unten
+const p = document.getElementById("plot").getContext("2d"), PW = 960, PH = 160, T = v.duration;
+for (const [key, col] of [["s", "#75b8ff"], ["f", "#fff"]]) {
+  p.strokeStyle = col; p.beginPath();
+  verlauf.forEach((e, i) => { const x = e.t / T * PW, y = 130 - e[key] * 120; i ? p.lineTo(x, y) : p.moveTo(x, y); });
+  p.stroke();
+}
+for (const e of verlauf) {
+  p.fillStyle = { gut: "#30d158", wenig: "#ff9f0a", schnell: "#ff453a", start: "#666" }[e.z];
+  p.fillRect(e.t / T * PW, 145, PW / verlauf.length + 1, 12);
+}
+window.ergebnis.fertig = true;
+document.getElementById("info").textContent += ` · fertig, Analyse ${window.ergebnis.ms.median} ms je Bild`;
+</script>
+</body>
+</html>

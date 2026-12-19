@@ -81,6 +81,7 @@ class Capture:
         self.preview = b""
         self.preview_seq = 0
         self.preview_size: tuple[int, int] | None = None
+        self.preview_spur = ""   # Live-Analyse des iPhones zu diesem Bild (Punkte fürs Netz), unverändert weitergereicht
         self.seen: dict[str, dict] = {}   # Quelle -> {zeit, name}
         self.rejected = 0
         self.saving: dict | None = None   # {"progress": 0..1} während des Zusammensetzens
@@ -102,7 +103,7 @@ class Capture:
             return key
 
     # --- Bilder ------------------------------------------------------------------------------------------
-    def frame(self, jpeg: bytes, source: str, name: str = "") -> dict:
+    def frame(self, jpeg: bytes, source: str, name: str = "", spur: str = "") -> dict:
         """Ein Bild von einer Quelle. Immer Vorschau, gespeichert nur während der Aufnahme."""
         size = jpeg_size(jpeg)
         if not size:
@@ -110,6 +111,7 @@ class Capture:
         with self.lock:
             self.seen[source] = {"zeit": time.time(), "name": name or source}
             self.preview, self.preview_size = jpeg, size
+            self.preview_spur = spur if len(spur) < 8000 and spur.isascii() else ""
             self.preview_seq += 1
             if not self.active or (self.source and source != self.source):
                 return self._state_locked(ok=True)
@@ -194,16 +196,16 @@ class Capture:
         d.update(handy={"url": self.lan_url, "fehler": self.lan_error, "an": self.lan is not None})
         return d
 
-    def latest(self, after: int, wait: float = 0.6) -> tuple[int, bytes]:
+    def latest(self, after: int, wait: float = 0.6) -> tuple[int, bytes, str]:
         """Neuestes Vorschaubild; wartet kurz, falls noch keins neuer als `after` da ist."""
         end = time.time() + wait
         while time.time() < end:
             with self.lock:
                 if self.preview_seq > after:
-                    return self.preview_seq, self.preview
+                    return self.preview_seq, self.preview, self.preview_spur
             time.sleep(0.03)
         with self.lock:
-            return self.preview_seq, self.preview
+            return self.preview_seq, self.preview, self.preview_spur
 
     # --- direkter Weg: HTTPS-Server im WLAN ---------------------------------------------------------------
     def _cert(self, ip: str) -> tuple[Path, Path]:
@@ -225,7 +227,8 @@ class Capture:
         stamp.write_text(names)
         return cert, key
 
-    def lan_start(self, page: str) -> dict:
+    def lan_start(self, files: dict) -> dict:
+        """files: Pfad unter /handy/<schlüssel>/ -> (Inhalt, Content-Type); "" ist die Seite."""
         if self.lan:
             return self.state()
         try:
@@ -233,7 +236,7 @@ class Capture:
             cert, key = self._cert(ip)
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.load_cert_chain(cert, key)
-            srv = ThreadingHTTPServer(("0.0.0.0", LAN_PORT), _phone_handler(self, page))
+            srv = ThreadingHTTPServer(("0.0.0.0", LAN_PORT), _phone_handler(self, files))
             srv.daemon_threads = True
             srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
             threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -250,7 +253,7 @@ class Capture:
             self.lan, self.lan_url = None, ""
 
 
-def _phone_handler(cap: Capture, page: str):
+def _phone_handler(cap: Capture, files: dict):
     class Phone(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -279,8 +282,9 @@ def _phone_handler(cap: Capture, page: str):
             sub = self._route()
             if sub is None:
                 return
-            if sub == "":
-                return self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
+            if sub in files:
+                body, ctype = files[sub]
+                return self._send(200, body.encode("utf-8"), ctype)
             if sub == "zustand":
                 return self._json(cap.state())
             self._json({"fehler": "nicht gefunden"}, 404)
@@ -294,7 +298,7 @@ def _phone_handler(cap: Capture, page: str):
             q = dict(p.split("=", 1) for p in (urlparse(self.path).query or "").split("&") if "=" in p)
             who = "handy:" + q.get("c", self.client_address[0])[:40]
             if sub == "bild":
-                return self._json(cap.frame(body, who, "iPhone (direkt)"))
+                return self._json(cap.frame(body, who, "iPhone (direkt)", self.headers.get("X-Spur") or ""))
             if sub == "steuern":
                 action = json.loads(body or b"{}").get("aktion")
                 if action == "start":

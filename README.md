@@ -66,6 +66,17 @@ Beim direkten Weg:
 
 Beim Stopp setzt Kugel die Bilder zu einem Video zusammen und öffnet es als neue Aufnahme.
 
+**Netz und Halt-Anzeige:** Während du filmst, legt Kugel ein Netz über alles, woran es sich später festhalten kann:
+Kanten, Muster, Gegenstände. Glatte Wände und Türen bleiben leer. Der Balken „Halt“ zeigt, wie gut das gerade klappt.
+Kugel warnt, bevor die Aufnahme zerfällt:
+- „Zu wenig im Bild …“: Etwas mit Muster mit ins Bild nehmen.
+- „Zu schnell …“: Langsamer schwenken.
+
+Beim direkten Weg rechnet das iPhone selbst, weil es jedes Kamerabild sieht. Das Netz erscheint auf dem iPhone und im
+Kugel-Fenster. Das Auge-Symbol blendet das Netz aus.
+
+![Netz über der Dartscheibe, die glatte Wand bleibt frei](docs/spur-netz.png)
+
 Läuft die Notch, zeigt sie außerdem:
 - den Fortschritt jeder Berechnung, mit einem Knopf zum Abbrechen,
 - während einer Aufnahme einen Stopp-Knopf,
@@ -119,6 +130,7 @@ Python 3.14 mit numpy wird nur für den Beispielraum gebraucht (`demo_scene.py`)
 | `genauigkeit.py` | Vergleicht die berechneten Kamerapositionen mit der echten Fahrt des Beispielraums |
 | `test_pipeline.py` | Schnelle Tests: `.venv\Scripts\python -m unittest test_pipeline -v` |
 | `web\` | Oberfläche (`index.html`, `app.js`, `viewer.js`, `capture.js`, `app.css`) im nojo-Design, `handy.html` ist die Aufnahmeseite fürs iPhone |
+| `web\spur.js` | Live-Analyse beim Filmen: Punkte finden und verfolgen, Netz zeichnen, warnen. `web\spur-pruefen.html?video=…` spielt ein Video zum Prüfen durch |
 | `aufnahmen\` | Ein Ordner je Aufnahme mit allen Zwischenergebnissen und `protokoll.txt`. Entfernte Aufnahmen landen in `_papierkorb` |
 | `docs\ARCHITEKTUR.md` | Wie die Teile zusammenspielen |
 
