@@ -127,6 +127,17 @@ class FlatTest(unittest.TestCase):
         self.assertGreater(r.estimate(p, "schnell")["kamera"], 0)
         tmp.cleanup()
 
+    def test_frame_selection_stays_shallow(self):
+        # ffmpeg scheitert an langen Ketten a+b+c+… (echte Aufnahme mit 120 Bildern)
+        e = pl._any_of([f"eq(n\\,{i})" for i in range(300)])
+        self.assertEqual(e.count("eq("), 300)
+        depth = deepest = 0
+        for ch in e:
+            depth += ch == "("
+            depth -= ch == ")"
+            deepest = max(deepest, depth)
+        self.assertLess(deepest, 30)
+
     def test_tonemap_only_for_hdr(self):
         self.assertEqual(pl.tonemap(False), "")
         self.assertIn("tonemap", pl.tonemap(True))

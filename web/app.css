@@ -202,3 +202,5 @@ svg[data-icon] { width: 16px; height: 16px; flex: none; }
 .cap-url { font: 10.5px/1.4 ui-monospace, Consolas, monospace; color: var(--n-faint); word-break: break-all; user-select: all; }
 .cap-tips { font-size: 11.5px; line-height: 1.55; color: var(--n-dim); padding-top: 10px; box-shadow: 0 -1px 0 var(--n-line); }
 .cap-tips b { color: var(--n-ink); font-weight: 600; }
+
+.overlay-info .small.warn { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--n-line, rgba(255,255,255,.1)); color: var(--n-warn, #ffcf6b); max-width: 460px; }

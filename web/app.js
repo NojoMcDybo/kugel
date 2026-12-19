@@ -290,7 +290,9 @@ async function meta(p) {
 async function showKamera(p, s, r) {
   const view = $("#view");
   view.innerHTML = `<div class="overlay-info n-liquid panel"><div class="big">${nf.format(r.registered)} von ${nf.format(r.images)} ${r.blickwinkel ? "Bildern" : "Ansichten"} verortet</div>
-    <div class="small">${nf.format(r.points)} Punkte · ${r.frames_on_path} Aufnahmeorte auf dem Weg (blau)${r.blickwinkel ? ` · Objektiv ${nf.format(r.blickwinkel)}° breit` : ""}<br>Ziehen: drehen · Rechtsklick ziehen: verschieben · Mausrad: zoomen</div></div>`;
+    <div class="small">${nf.format(r.points)} Punkte · ${r.frames_on_path} Aufnahmeorte auf dem Weg (blau)${r.blickwinkel ? ` · Objektiv ${nf.format(r.blickwinkel)}° breit` : ""}<br>Ziehen: drehen · Rechtsklick ziehen: verschieben · Mausrad: zoomen</div>
+    ${r.stuecke ? `<div class="small warn">Die Aufnahme ist in ${r.stuecke.length} Stücke zerfallen (${r.stuecke.join(", ")} Bilder). Kugel nutzt das größte${r.bereich ? `, Bild ${r.bereich[0]} bis ${r.bereich[1]}` : ""}.
+      Meist liegt das an glatten, einfarbigen Wänden oder Türen im Bild oder an einem schnellen Schwenk. Dort langsamer gehen und etwas mit Muster mit ins Bild nehmen.</div>` : ""}</div>`;
   const v = viewer();
   v.attach(view);
   v.clear();

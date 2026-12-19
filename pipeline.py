@@ -82,12 +82,21 @@ def _hash(obj) -> str:
     return hashlib.sha1(json.dumps(obj, sort_keys=True).encode()).hexdigest()[:12]
 
 
+def _any_of(terms: list[str]) -> str:
+    """Verknüpft Bedingungen für ffmpeg als ausgeglichenen Baum. Eine lange Kette a+b+c+…
+    überschreitet ab etwa 100 Gliedern die Verschachtelungsgrenze von ffmpeg."""
+    if len(terms) <= 8:
+        return "+".join(terms)
+    mid = len(terms) // 2
+    return f"({_any_of(terms[:mid])})+({_any_of(terms[mid:])})"
+
+
 def units(step: str, preset: dict, info: dict | None, done: dict | None = None) -> float:
     """Arbeitsmenge eines Schritts für die Zeitschätzung (Einheit je Schritt verschieden)."""
     n = preset["bilder"]
     if info and info.get("duration"):
         n = min(n, max(8, int(info["duration"] * per_second(info))))
-    if done and done.get("bilder", {}).get("result", {}).get("count"):
+    if done and ((done.get("bilder") or {}).get("result") or {}).get("count"):
         n = done["bilder"]["result"]["count"]
     mpx = preset["size"] ** 2 * preset.get("aspect", 1.0) / 1e6
     if step == "pruefen":
@@ -416,7 +425,7 @@ class Runner:
         for d in (out, prev):
             shutil.rmtree(d, ignore_errors=True)
             d.mkdir()
-        sel = "+".join(f"eq(n\\,{n})" for n, _, _ in picks)
+        sel = _any_of([f"eq(n\\,{n})" for n, _, _ in picks])
         graph = (f"[0:v]fps={cand_rate:.4f},select='{sel}',{tonemap(info.get('hdr'))}split=2[a][b];[b]scale=480:-2[t]")
         total = len(picks)
 
@@ -599,6 +608,8 @@ class Runner:
         if model is None:
             raise StepError("COLMAP hat keine Kamerapositionen gefunden. Häufige Ursachen: zu schnell gelaufen, "
                             "zu wenig Struktur im Bild (weiße Wände, Schnee) oder zu wenige Bilder.")
+        # Zerfallen? Größen aller Stücke merken, bevor die kleinen gelöscht werden
+        pieces = sorted((self._registered(m) for m in sparse.iterdir() if (m / "images.bin").exists()), reverse=True)
         if model.name != "0":  # Brush erwartet sparse/0
             tmp = sparse / "_0"
             model.rename(tmp)
@@ -620,6 +631,10 @@ class Runner:
                                                           encoding="utf-8")
         out = {"registered": registered, "images": n_img, "points": len(points) // 6 if points else 0,
                "share": round(registered / max(1, n_img), 3), "frames_on_path": len(centers)}
+        if len(pieces) > 1 and pieces[1] >= 3:
+            nums = sorted(int(re.sub(r"\D", "", c["name"].split("/")[-1]) or 0) for c in centers)
+            out["stuecke"] = pieces
+            out["bereich"] = [nums[0], nums[-1]] if nums else None
         if flat:  # geschätzte Brennweite -> Blickwinkel, zum Prüfen
             cams = [l.split() for l in open(txt / "cameras.txt", encoding="utf-8") if l.strip() and not l.startswith("#")]
             if cams:
@@ -654,11 +669,14 @@ class Runner:
 
     @staticmethod
     def _largest_model(sparse: Path) -> Path | None:
-        best, best_size = None, 0
+        """Das Stück mit den meisten verorteten Bildern (bei Gleichstand das mit mehr Punkten)."""
+        best, best_key = None, (0, 0)
         for m in sparse.iterdir() if sparse.exists() else []:
             img = m / "images.bin"
-            if img.exists() and img.stat().st_size > best_size:
-                best, best_size = m, img.stat().st_size
+            if img.exists():
+                key = (Runner._registered(m), img.stat().st_size)
+                if key > best_key:
+                    best, best_key = m, key
         return best
 
     @staticmethod
