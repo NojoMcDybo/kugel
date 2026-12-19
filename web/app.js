@@ -1,11 +1,17 @@
 // Kugel – Oberfläche. Liest alle 600 ms den Zustand vom lokalen Server und zeichnet nur, was sich geändert hat.
 import { Viewer } from "/web/viewer.js";
+import { CaptureView } from "/web/capture.js";
 
 const $ = (s, el = document) => el.querySelector(s);
 const STEPS = ["pruefen", "bilder", "ansichten", "kamera", "training"];
 const LABEL = { pruefen: "Video", bilder: "Bilder", ansichten: "Ansichten", kamera: "Kamerapositionen", training: "Splat" };
+const ABOUT_FLAT = {
+  pruefen: "Liest das Video: Auflösung, Bildrate, Drehung und ob es HDR ist (iPhones filmen meist in HDR).",
+  ansichten: "Bringt die ausgewählten Bilder auf die Arbeitsgröße der gewählten Qualität.",
+  kamera: "COLMAP sucht markante Punkte, ordnet sie über die Bilder zu und berechnet daraus, wo das Handy bei jedem Bild war. Den Blickwinkel des Objektivs schätzt es dabei mit.",
+};
 const ABOUT = {
-  pruefen: "Liest das Video und prüft, ob es ein 360-Video im 2:1-Format ist. Dauert nur einen Moment.",
+  pruefen: "Liest das Video und erkennt, ob es ein 360-Video (2:1) oder ein normales Video ist. Dauert nur einen Moment.",
   bilder: "Misst die Schärfe vieler Einzelbilder und behält aus jedem Zeitabschnitt das schärfste. Unscharfe Bilder würden den Splat verwischen.",
   ansichten: "Zerlegt jedes 360-Bild in normale Kamerabilder mit 90° Blickwinkel, ringsum wie ein Fächer. Damit kann COLMAP rechnen.",
   kamera: "COLMAP sucht markante Punkte, ordnet sie über die Bilder zu und berechnet daraus, wo die Kamera bei jedem Bild stand. Die Ansichten eines 360-Bildes sind dabei fest miteinander verbunden.",
@@ -14,8 +20,11 @@ const ABOUT = {
 const nf = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 1 });
 const st = {
   z: null, p: null, id: localStorage.getItem("kugel.id"), step: null, manual: false,
-  icons: null, viewKey: "", viewer: null, pointsKey: "", splatKey: "", splatLoading: false,
+  icons: null, viewKey: "", viewer: null, pointsKey: "", splatKey: "", splatLoading: false, capture: null,
 };
+const isFlat = (p) => p?.steps?.pruefen?.result?.kind === "flach";
+const label = (p, k) => (k === "ansichten" && isFlat(p) ? "Bildgröße" : LABEL[k]);
+const about = (p, k) => (isFlat(p) && ABOUT_FLAT[k]) || ABOUT[k];
 
 // ---------- Hilfen ----------
 async function api(path, body) {
@@ -54,7 +63,7 @@ function renderList() {
   const list = $("#list");
   const items = st.z.projects;
   if (!items.length) {
-    list.innerHTML = `<div class="list-empty">Noch keine Aufnahmen. Füge ein 360-Video hinzu oder probiere den Beispielraum.</div>`;
+    list.innerHTML = `<div class="list-empty">Noch keine Aufnahmen. Füge ein Video hinzu, nimm mit dem Handy auf oder probiere ein Beispiel.</div>`;
     return;
   }
   list.innerHTML = items.map((p) => {
@@ -65,12 +74,22 @@ function renderList() {
     else if (p.last_done) { txt = `bis ${LABEL[p.last_done]}`; }
     const meta = [txt, p.duration ? `${Math.round(p.duration)} s` : ""].filter(Boolean).join(" · ");
     const thumb = p.thumb ? `style="background-image:url('/dateien/${encodeURIComponent(p.id)}/titelbild.jpg')"` : "";
-    return `<button class="item${p.id === st.id ? " active" : ""}" data-id="${esc(p.id)}">
+    return `<button class="item${p.id === st.id && !st.capture?.open ? " active" : ""}" data-id="${esc(p.id)}">
       <span class="thumb" ${thumb}></span>
-      <span><div class="name">${esc(p.name)}</div><div class="meta"><span class="dot ${dot}"></span>${esc(meta)}</div></span>
+      <span class="txt"><div class="name">${p.kind ? `<span class="kind">${p.kind === "flach" ? "HANDY" : "360°"}</span>` : ""}${esc(p.name)}</div><div class="meta"><span class="dot ${dot}"></span><span class="mt">${esc(meta)}</span></div></span>
       ${p.running ? `<span class="run-bar"><i style="width:${(p.progress || 0) * 100}%"></i></span>` : ""}
     </button>`;
   }).join("");
+}
+
+function renderInbox() {
+  // Videos, die vom iPhone über die Notch gekommen sind (Teilen › Notch, LocalSend)
+  const box = $("#inbox");
+  const vids = st.z.notch?.videos || [];
+  box.hidden = !vids.length;
+  const html = vids.length ? `<div class="n-eyebrow">Vom iPhone über die Notch</div>` + vids.map((v) =>
+    `<button class="inbox-item" data-pfad="${esc(v.pfad)}" title="Als Aufnahme hinzufügen">${icon("plus")}<span class="nm">${esc(v.name)}</span><span class="mb">${nf.format(v.mb)} MB</span></button>`).join("") : "";
+  if (box.dataset.h !== html) { box.innerHTML = html; box.dataset.h = html; }
 }
 
 function renderTools() {
@@ -86,6 +105,7 @@ function autoStep(p) {
 }
 
 function renderProject() {
+  if (st.capture?.open) return;
   const p = st.p;
   const has = !!p;
   for (const id of ["#topbar", "#quality", "#steps"]) $(id).hidden = !has;
@@ -106,6 +126,7 @@ function renderTopbar(p) {
     pills.push(`<span class="n-pill">${i.width} × ${i.height}</span>`, `<span class="n-pill">${nf.format(i.fps)} Bilder/s</span>`,
       `<span class="n-pill">${nf.format(i.duration)} s</span>`);
   }
+  if (i?.hdr) pills.push(`<span class="n-pill">HDR</span>`);
   if (p.steps.training.status === "done") pills.push(`<span class="n-pill ok">Splat fertig</span>`);
   const html = pills.join("");
   if ($("#facts").innerHTML !== html) $("#facts").innerHTML = html;
@@ -123,12 +144,14 @@ function renderQuality(p) {
       <span class="lb"><i style="width:${Math.max(4, (est[k].gesamt / max) * 100)}%"></i></span></button>`).join("");
   if (seg.dataset.h !== segHtml) { seg.innerHTML = segHtml; seg.dataset.h = segHtml; }
   const v = presets[cur];
-  $("#q-detail").innerHTML = `<b>${v.bilder}</b> Bilder · <b>${v.views}</b> Ansichten je Bild · <b>${v.size}</b> px<br><b>${nf.format(v.steps)}</b> Trainingsschritte`;
+  $("#q-detail").innerHTML = isFlat(p)
+    ? `bis <b>${v.flach.bilder}</b> Bilder · lange Seite <b>${v.flach.size}</b> px<br><b>${nf.format(v.steps)}</b> Trainingsschritte`
+    : `<b>${v.bilder}</b> Bilder · <b>${v.views}</b> Ansichten je Bild · <b>${v.size}</b> px<br><b>${nf.format(v.steps)}</b> Trainingsschritte`;
   const e = est[cur];
   const rows = STEPS.map((k) => {
     const s = p.steps[k];
     const val = s.status === "running" ? `läuft · ${rest(s.eta)}` : (e[k] < 1 && s.status === "done" ? "fertig" : `~${dur(e[k])}`);
-    return `<span class="k">${LABEL[k]}</span><span class="v">${val}</span>`;
+    return `<span class="k">${label(p, k)}</span><span class="v">${val}</span>`;
   }).join("");
   const running = STEPS.some((k) => p.steps[k].status === "running");
   // Während eines Laufs: Restzeit = laufender Schritt (gemessen) + noch ausstehende Schritte (geschätzt)
@@ -153,7 +176,7 @@ function stepSub(s, k) {
   if (s.status === "done") {
     const r = s.result || {};
     const what = { pruefen: r.duration ? `${nf.format(r.duration)} s Video` : "", bilder: `${r.count} Bilder`,
-      ansichten: `${nf.format(r.count || 0)} Ansichten`, kamera: `${Math.round((r.share || 0) * 100)} % verortet`,
+      ansichten: r.flach ? `${r.width} × ${r.height}` : `${nf.format(r.count || 0)} Ansichten`, kamera: `${Math.round((r.share || 0) * 100)} % verortet`,
       training: `${nf.format(r.splats || 0)} Splats` }[k];
     return `${what} · ${dur(s.seconds)}`;
   }
@@ -163,11 +186,12 @@ function stepSub(s, k) {
 function renderSteps(p) {
   const nav = $("#steps");
   if (!nav.children.length) {
-    nav.innerHTML = STEPS.map((k, i) => `<button class="step" data-step="${k}"><span class="lbl"><span class="num">${i + 1}</span>${LABEL[k]}</span><span class="sub"></span><span class="bar"><i></i></span></button>`).join("");
+    nav.innerHTML = STEPS.map((k, i) => `<button class="step" data-step="${k}"><span class="lbl"><span class="num">${i + 1}</span><span class="name"></span></span><span class="sub"></span><span class="bar"><i></i></span></button>`).join("");
   }
   for (const b of nav.children) {
     const k = b.dataset.step, s = p.steps[k];
     b.className = `step ${s.status || "idle"}${k === st.step ? " sel" : ""}`;
+    $(".name", b).textContent = label(p, k);
     $(".sub", b).textContent = stepSub(s, k);
     $(".bar i", b).style.width = `${(s.status === "done" ? 1 : s.progress || 0) * 100}%`;
   }
@@ -196,24 +220,24 @@ function renderView(p) {
   if (!full) st.viewer?.detach();
 
   if (s.status === "error" || s.status === "cancelled") {
-    view.innerHTML = `<div class="v-head"><h2>${LABEL[k]}</h2></div><div class="note err"><b>${s.status === "error" ? "Das hat nicht geklappt." : "Abgebrochen."}</b><br>${esc(s.detail)}<div class="log">${esc((p.log_tail || []).join("\n"))}</div></div>`;
+    view.innerHTML = `<div class="v-head"><h2>${label(p, k)}</h2></div><div class="note err"><b>${s.status === "error" ? "Das hat nicht geklappt." : "Abgebrochen."}</b><br>${esc(s.detail)}<div class="log">${esc((p.log_tail || []).join("\n"))}</div></div>`;
     return;
   }
   if (s.status !== "done" && !(k === "training" && s.preview)) {
     view.classList.remove("full");
-    view.innerHTML = `<div class="v-head"><h2>${LABEL[k]}</h2><span class="sub">${s.status === "running" ? "läuft" : "noch nicht berechnet"}</span></div>
-      ${s.status === "running" ? busyCard(s, `${LABEL[k]} wird berechnet`) : ""}<p class="lead">${ABOUT[k]}</p>`;
+    view.innerHTML = `<div class="v-head"><h2>${label(p, k)}</h2><span class="sub">${s.status === "running" ? "läuft" : "noch nicht berechnet"}</span></div>
+      ${s.status === "running" ? busyCard(s, `${label(p, k)} wird berechnet`) : ""}<p class="lead">${about(p, k)}</p>`;
     return;
   }
   const r = s.result || {};
   if (k === "pruefen") {
     view.innerHTML = `<div class="v-head"><h2>Video</h2><span class="sub">${esc(p.video)}</span></div>
-      <div class="pano" style="background-image:url('${fileUrl("titelbild.jpg", s.finished)}')"></div>
+      <div class="pano${r.kind === "flach" ? " flat" : ""}" style="background-image:url('${fileUrl("titelbild.jpg", s.finished)}')"></div>
       <div class="tiles">
         <div class="tile"><div class="k">Auflösung</div><div class="v">${r.width} × ${r.height}</div></div>
         <div class="tile"><div class="k">Bildrate</div><div class="v">${nf.format(r.fps)}<small>Bilder/s</small></div></div>
         <div class="tile"><div class="k">Dauer</div><div class="v">${nf.format(r.duration)}<small>s</small></div></div>
-        <div class="tile"><div class="k">Format</div><div class="v">2 : 1<small>360° ✓</small></div></div>
+        <div class="tile"><div class="k">Art</div><div class="v">${r.kind === "flach" ? `Handy<small>${r.width > r.height ? "quer" : "hochkant"}</small>` : `360°<small>2 : 1</small>`}</div></div>
       </div>`;
   } else if (k === "bilder") {
     const fr = r.frames || [];
@@ -223,6 +247,10 @@ function renderView(p) {
         const sharp = hi > lo ? 1 - (f.unschaerfe - lo) / (hi - lo) : 1;
         return `<div class="frame"><img loading="lazy" src="${fileUrl("vorschau/" + f.datei, s.finished)}" alt=""><div class="cap"><span>${nf.format(f.zeit)} s</span><span>Schärfe</span></div><span class="sharp" title="Unschärfe ${f.unschaerfe}"><i style="width:${Math.round(25 + 75 * sharp)}%"></i></span></div>`;
       }).join("")}</div>`;
+  } else if (k === "ansichten" && r.flach) {
+    view.innerHTML = `<div class="v-head"><h2>Bildgröße</h2><span class="sub">${nf.format(r.count)} Bilder · ${r.width} × ${r.height} px</span></div>
+      <div class="frames">${Array.from({ length: r.count }, (_, i) => `f${String(i + 1).padStart(4, "0")}.jpg`).map((f) =>
+        `<div class="frame"><img loading="lazy" src="${fileUrl("colmap/images/v0/" + f, s.finished)}" alt=""></div>`).join("")}</div>`;
   } else if (k === "ansichten") {
     const n = p.steps.bilder.result?.count || 1;
     view.innerHTML = `<div class="v-head"><h2>Ansichten</h2><span class="sub">${r.per_frame} Ansichten je 360-Bild · ${r.size} × ${r.size} px · ${nf.format(r.count)} insgesamt</span></div>
@@ -261,8 +289,8 @@ async function meta(p) {
 
 async function showKamera(p, s, r) {
   const view = $("#view");
-  view.innerHTML = `<div class="overlay-info n-liquid panel"><div class="big">${nf.format(r.registered)} von ${nf.format(r.images)} Ansichten verortet</div>
-    <div class="small">${nf.format(r.points)} Punkte · ${r.frames_on_path} Aufnahmeorte auf dem Weg (blau)<br>Ziehen: drehen · Rechtsklick ziehen: verschieben · Mausrad: zoomen</div></div>`;
+  view.innerHTML = `<div class="overlay-info n-liquid panel"><div class="big">${nf.format(r.registered)} von ${nf.format(r.images)} ${r.blickwinkel ? "Bildern" : "Ansichten"} verortet</div>
+    <div class="small">${nf.format(r.points)} Punkte · ${r.frames_on_path} Aufnahmeorte auf dem Weg (blau)${r.blickwinkel ? ` · Objektiv ${nf.format(r.blickwinkel)}° breit` : ""}<br>Ziehen: drehen · Rechtsklick ziehen: verschieben · Mausrad: zoomen</div></div>`;
   const v = viewer();
   v.attach(view);
   v.clear();
@@ -332,12 +360,12 @@ function renderEmpty() {
   const view = $("#view");
   view.classList.remove("full", "dim");
   view.innerHTML = `<div class="empty"><img src="/web/kugel.svg" width="64" height="64" alt="">
-    <h1>Vom 360-Video zum begehbaren Raum</h1>
-    <p>Lauf mit der 360-Kamera langsam durch einen Raum und füge das Video hier hinzu. Kugel macht daraus einen Gaussian Splat, durch den du dich frei bewegen kannst.</p>
-    <div class="row"><button class="n-btn primary" id="add2">Video hinzufügen</button><button class="n-btn" id="example2">Beispielraum ausprobieren</button></div>
-    <ol><li>Insta360-Aufnahme in Insta360 Studio als 360-Video (MP4) exportieren</li><li>Video hinzufügen und Qualität wählen</li><li>„Splat bauen“: Bilder, Ansichten, Kamerapositionen, Training</li></ol></div>`;
+    <h1>Vom Video zum begehbaren Raum</h1>
+    <p>Lauf langsam durch einen Raum, mit der 360-Kamera oder dem Handy. Kugel macht daraus einen Gaussian Splat, durch den du dich frei bewegen kannst.</p>
+    <div class="row"><button class="n-btn primary" id="add2">Video hinzufügen</button><button class="n-btn" id="capture2">Vom Handy aufnehmen</button></div>
+    <ol><li>360-Video aus Insta360 Studio (MP4), ein Handyvideo oder live vom iPhone</li><li>Qualität wählen</li><li>„Splat bauen“: Bilder, Ansichten, Kamerapositionen, Training</li></ol></div>`;
   $("#add2").onclick = addVideo;
-  $("#example2").onclick = addExample;
+  $("#capture2").onclick = openCapture;
 }
 
 // ---------- Aktionen ----------
@@ -353,8 +381,25 @@ async function addVideo() {
     if (r.id) await select(r.id);
   } catch (e) { toast(e.message); }
 }
-async function addExample() {
-  try { const r = await api("/api/beispiel", {}); await select(r.id); } catch (e) { toast(e.message); }
+async function addExample(art) {
+  try { const r = await api("/api/beispiel", { art }); await select(r.id); } catch (e) { toast(e.message); }
+}
+async function addPath(pfad) {
+  try { const r = await api("/api/hinzufuegen", { pfad }); await select(r.id); } catch (e) { toast(e.message); }
+}
+
+function openCapture() {
+  if (st.capture?.open) return;
+  st.viewer?.detach();
+  st.viewKey = "";
+  for (const id of ["#topbar", "#quality", "#steps"]) $(id).hidden = true;
+  document.querySelectorAll(".item.active").forEach((el) => el.classList.remove("active"));
+  st.capture = new CaptureView({
+    api, toast, icon,
+    onDone: async (id) => { toast("Aufnahme gespeichert. Jetzt Qualität wählen und „Splat bauen“."); st.capture = null; await select(id); },
+    onClose: () => { st.capture = null; st.viewKey = ""; refresh(); },
+  });
+  st.capture.show($("#view"), $("#cap-panel"));
 }
 
 async function refresh() {
@@ -364,15 +409,27 @@ async function refresh() {
   if (st.id && !st.z.projects.some((p) => p.id === st.id)) st.id = null;
   if (!st.id && st.z.projects.length) st.id = st.z.projects[0].id;
   renderList();
+  renderInbox();
   renderTools();
-  st.p = st.id ? await api(`/api/projekt/${encodeURIComponent(st.id)}`).catch(() => null) : null;
+  if (st.capture?.open) return;
+  const prevId = st.p?.id;
+  // kurzer Aussetzer beim Abfragen: alten Stand behalten statt kurz die leere Startseite zu zeigen
+  st.p = st.id ? await api(`/api/projekt/${encodeURIComponent(st.id)}`).catch(() => (prevId === st.id ? st.p : null)) : null;
   renderProject();
 }
 
 function wire() {
   $("#add").onclick = addVideo;
-  $("#example").onclick = addExample;
-  $("#list").addEventListener("click", (e) => { const b = e.target.closest(".item"); if (b) select(b.dataset.id); });
+  $("#example").onclick = () => addExample("360");
+  $("#example-flat").onclick = () => addExample("flach");
+  $("#capture").onclick = openCapture;
+  $("#inbox").addEventListener("click", (e) => { const b = e.target.closest(".inbox-item"); if (b) addPath(b.dataset.pfad); });
+  $("#list").addEventListener("click", (e) => {
+    const b = e.target.closest(".item");
+    if (!b) return;
+    if (st.capture?.open) { if (st.capture.state?.aktiv) return toast("Erst die Aufnahme beenden."); st.capture.close(); }
+    select(b.dataset.id);
+  });
   $("#steps").addEventListener("click", (e) => {
     const b = e.target.closest(".step");
     if (!b) return;

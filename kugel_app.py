@@ -1,4 +1,4 @@
-"""Kugel – vom 360-Video zum Gaussian Splat. Lokaler Server (127.0.0.1) plus eigenes Fenster.
+"""Kugel – vom Video (360° oder Handy) zum Gaussian Splat. Lokaler Server (127.0.0.1) plus eigenes Fenster.
 
     python kugel_app.py               starten (öffnet das Fenster)
     python kugel_app.py --no-browser  nur den Server (z. B. zum Testen im Browser)
@@ -22,6 +22,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+import capture
+import notch
 import pipeline as pl
 import tools
 
@@ -29,6 +31,7 @@ ROOT = Path(__file__).resolve().parent
 WEB = ROOT / "web"
 DATA = Path(os.environ.get("KUGEL_DATA", ROOT / "aufnahmen"))
 EXAMPLE = ROOT / "beispiel" / "beispielraum.mp4"
+FLAT_EXAMPLE = ROOT / "beispiel" / "handyvideo.mp4"
 APP_PORT = 47831
 IDLE_CHECKS = 6  # 6 × 10 s ohne Lebenszeichen der Seite: Server beendet sich
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -39,7 +42,9 @@ mimetypes.add_type("application/octet-stream", ".ply")
 
 projects: dict[str, pl.Project] = {}
 runner: pl.Runner | None = None
+cap: capture.Capture | None = None
 seen = [0]
+last_capture = {"id": None, "fehler": None}
 
 
 def load_projects():
@@ -62,7 +67,7 @@ def summary(p: pl.Project) -> dict:
     return {"id": p.id, "name": d["name"], "created": d["created"], "preset": d.get("preset"),
             "last_done": last, "running": running, "error": error,
             "progress": steps[running].get("progress", 0) if running else None,
-            "thumb": (p.dir / "titelbild.jpg").exists(), "duration": info.get("duration"),
+            "thumb": (p.dir / "titelbild.jpg").exists(), "duration": info.get("duration"), "kind": info.get("kind"),
             "size": f"{info['width']} × {info['height']}" if info else None}
 
 
@@ -86,20 +91,61 @@ def _tail(path: Path, n: int) -> list[str]:
 
 def presets_public() -> dict:
     return {k: {"label": v["label"], "bilder": v["bilder"], "views": len(v["views"]), "size": v["size"],
-                "steps": v["steps"]} for k, v in pl.PRESETS.items()}
+                "steps": v["steps"], "flach": v["flach"]} for k, v in pl.PRESETS.items()}
 
 
 def pick_video() -> str | None:
     """Windows-Dateiauswahl (PowerShell, STA)."""
     script = ("Add-Type -AssemblyName System.Windows.Forms;"
               "$d = New-Object System.Windows.Forms.OpenFileDialog;"
-              "$d.Title = '360-Video auswählen';"
-              "$d.Filter = '360-Videos (*.mp4;*.mov;*.insv)|*.mp4;*.mov;*.insv|Alle Dateien (*.*)|*.*';"
+              "$d.Title = 'Video auswählen (360° oder Handy)';"
+              "$d.Filter = 'Videos (*.mp4;*.mov;*.m4v;*.insv)|*.mp4;*.mov;*.m4v;*.insv|Alle Dateien (*.*)|*.*';"
               "if ($d.ShowDialog() -eq 'OK') { [Console]::OutputEncoding = [Text.Encoding]::UTF8; $d.FileName }")
     r = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", script], capture_output=True,
                        creationflags=NO_WINDOW)
     path = r.stdout.decode("utf-8", "replace").strip()
     return path or None
+
+
+def finish_capture():
+    """Aufnahme beenden, als Video speichern und als neue Aufnahme anlegen (vom Fenster, Handy oder der Notch)."""
+    try:
+        video = cap.stop_and_build()
+    except (ValueError, FileNotFoundError) as e:
+        last_capture.update(id=None, fehler=str(e))
+        return None
+    if not video:
+        return None
+    p = add_project(video, time.strftime("Handy %d.%m. %H:%M"))
+    last_capture.update(id=p.id, fehler=None)
+    return p
+
+
+def notch_state() -> dict | None:
+    """Was die Notch zeigen soll (None: nichts)."""
+    st = cap.state() if cap else {}
+    if st.get("aktiv"):
+        sec = int(st["dauer"])
+        return {"subtitle": f"Aufnahme läuft · {st['bilder']} Bilder", "value": f"{sec // 60}:{sec % 60:02d}",
+                "progress": -1, "actions": [{"id": "stopp", "label": "Stopp", "icon": "stop"}]}
+    if st.get("speichern"):
+        return {"subtitle": "Aufnahme wird gespeichert", "progress": st["speichern"]["progress"]}
+    cur = runner.current if runner else None
+    if cur and runner.busy():
+        s = next((k for k in pl.STEPS if cur.step(k).get("status") == "running"), None)
+        if s:
+            prog = cur.step(s).get("progress", 0)
+            return {"subtitle": f"{cur.data['name']} · {pl.STEP_LABELS[s]}", "value": f"{round(prog * 100)} %",
+                    "progress": prog, "actions": [{"id": "abbrechen", "label": "Abbrechen", "icon": "close"}]}
+    # kurz nach dem Ende: Ergebnis zeigen (10 min), beim ersten Mal klappt die Notch auf
+    for p in projects.values():
+        tr = p.step("training")
+        age = time.time() - (tr.get("finished") or 0)
+        if tr.get("status") == "done" and age < 600:
+            ply = p.dir / "splat" / "ergebnis.ply"
+            return {"subtitle": f"{p.data['name']} · Splat fertig", "value": "✓", "progress": 1,
+                    "alert": age < 4, "ttl": 600, "shelf": [str(ply)] if ply.exists() else None}
+    return None
 
 
 def add_project(video: Path, name: str | None = None) -> pl.Project:
@@ -148,8 +194,29 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return {}
 
-    # --- GET -------------------------------------------------------------------------------------------
+    def _guard(self, fn):
+        """Unerwartete Fehler: als Antwort melden und mitschreiben, statt die Verbindung wortlos zu schließen."""
+        try:
+            fn()
+        except (ConnectionError, BrokenPipeError):
+            pass
+        except Exception as e:
+            import traceback
+            with open(DATA / "_server_fehler.txt", "a", encoding="utf-8") as fh:
+                fh.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} {self.command} {self.path}\n{traceback.format_exc()}\n")
+            try:
+                self._json({"fehler": f"Interner Fehler: {e}"}, 500)
+            except OSError:
+                pass
+
     def do_GET(self):
+        self._guard(self._get)
+
+    def do_POST(self):
+        self._guard(self._post)
+
+    # --- GET -------------------------------------------------------------------------------------------
+    def _get(self):
         seen[0] = 0
         url = urlparse(self.path)
         parts = [unquote(x) for x in url.path.split("/") if x]
@@ -169,26 +236,74 @@ class Handler(BaseHTTPRequestHandler):
                 return self._file(target)
             if parts == ["api", "zustand"]:
                 cur = runner.current
+                known = {p.data["video"] for p in projects.values()}
                 return self._json({"tools": tools.status(), "busy": runner.busy(),
                                    "current": cur.id if cur else None, "presets": presets_public(),
-                                   "example": EXAMPLE.exists(),
+                                   "example": EXAMPLE.exists(), "flach_beispiel": FLAT_EXAMPLE.exists(),
+                                   "notch": {"an": notch.available(), "videos": notch.received_videos(known)},
                                    "projects": [summary(p) for p in sorted(projects.values(),
                                                                            key=lambda p: -p.data["created"])]})
             if len(parts) == 3 and parts[:2] == ["api", "projekt"] and parts[2] in projects:
                 return self._json(details(projects[parts[2]]))
             if parts == ["api", "ping"]:
                 return self._json({"ok": True})
+            if parts == ["api", "aufnahme"]:
+                return self._json({**cap.state(), "notch": notch.available(), "letzte": last_capture})
+            if parts == ["api", "aufnahme", "vorschau"]:
+                after = int((dict(q.split("=", 1) for q in url.query.split("&") if "=" in q)).get("nach", 0) or 0)
+                seq, jpeg = cap.latest(after)
+                if not jpeg:
+                    return self._json({"fehler": "noch kein Bild"}, 404)
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(jpeg)))
+                self.send_header("X-Bild", str(seq))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return self.wfile.write(jpeg)
             return self._json({"fehler": "unbekannt"}, 404)
         except (ConnectionError, OSError):
             pass
 
     # --- POST ------------------------------------------------------------------------------------------
-    def do_POST(self):
+    def _post(self):
         seen[0] = 0
         parts = [unquote(x) for x in urlparse(self.path).path.split("/") if x]
+        if parts == ["api", "aufnahme", "bild"]:  # Bild aus dem Kugel-Fenster (Kamera „Notch iPhone“ o. a.)
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > capture.MAX_FRAME:
+                return self._json({"fehler": "zu groß"}, 413)
+            return self._json(cap.frame(self.rfile.read(n), "fenster", "Kamera am PC"))
         body = self._body()
         p = projects.get(parts[2]) if len(parts) >= 3 else None
         try:
+            if parts == ["api", "aufnahme", "start"]:
+                src = "fenster"
+                if body.get("quelle") == "handy":  # das Handy, das zuletzt Bilder geschickt hat
+                    phones = {k: v for k, v in cap.state()["quellen"].items() if k.startswith("handy:") and v["vor"] < 5}
+                    if not phones:
+                        return self._json({"fehler": "Kein Handy verbunden. QR-Code mit dem iPhone scannen."}, 409)
+                    src = min(phones, key=lambda k: phones[k]["vor"])
+                return self._json(cap.start(src))
+            if parts == ["api", "aufnahme", "stopp"]:
+                p2 = finish_capture()
+                if not p2:
+                    return self._json({"fehler": last_capture["fehler"] or "Es läuft keine Aufnahme."}, 409)
+                return self._json({"id": p2.id})
+            if parts == ["api", "aufnahme", "verwerfen"]:
+                cap.discard()
+                return self._json({"ok": True})
+            if parts == ["api", "handy", "an"]:
+                return self._json(cap.lan_start((WEB / "handy.html").read_text(encoding="utf-8")))
+            if parts == ["api", "handy", "aus"]:
+                cap.lan_stop()
+                return self._json({"ok": True})
+            if parts == ["api", "notch"]:  # Knopf in der Notch-Activity
+                if body.get("action") == "abbrechen":
+                    runner.cancel()
+                elif body.get("action") == "stopp":
+                    threading.Thread(target=finish_capture, daemon=True).start()
+                return self._json({"ok": True})
             if parts == ["api", "hinzufuegen"]:
                 path = body.get("pfad") or pick_video()
                 if not path:
@@ -200,6 +315,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not EXAMPLE.exists():
                     return self._json({"fehler": "Der Beispielraum fehlt. Einmal ausführen: "
                                                  ".venv\\Scripts\\python demo_scene.py"}, 400)
+                if body.get("art") == "flach":
+                    if not FLAT_EXAMPLE.exists():
+                        return self._json({"fehler": "Das Beispiel-Handyvideo fehlt (demo_scene.py --flach)."}, 400)
+                    return self._json({"id": add_project(FLAT_EXAMPLE, "Beispielraum (Handy)").id})
                 return self._json({"id": add_project(EXAMPLE, "Beispielraum").id})
             if parts == ["api", "abbrechen"]:
                 runner.cancel()
@@ -281,20 +400,27 @@ def watchdog(srv):
         time.sleep(10)
         seen[0] += 1
         if seen[0] > IDLE_CHECKS:
+            if cap and cap.active:  # Handy nimmt gerade auf: weiterlaufen
+                seen[0] = 0
+                continue
             runner.cancel()
             srv.shutdown()
             return
 
 
 def main():
-    global runner
+    global runner, cap
     port = int(sys.argv[sys.argv.index("--port") + 1]) if "--port" in sys.argv else APP_PORT
     if "--no-browser" not in sys.argv and (url := running_url()):
         open_window(url)
         return
     load_projects()
     runner = pl.Runner(DATA / "_leistung.json")
+    cap = capture.Capture(DATA)
+    cap.on_stop_request = finish_capture
     srv = Server(("127.0.0.1", port), Handler)
+    notch.Notifier(notch_state, WEB / "kugel.svg", ROOT / "Kugel starten.cmd",
+                   f"http://127.0.0.1:{srv.server_port}/api/notch").start()
     url = f"http://127.0.0.1:{srv.server_port}/"
     print(f"Kugel läuft unter {url}", flush=True)
     if "--no-browser" not in sys.argv:

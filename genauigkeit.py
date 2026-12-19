@@ -1,6 +1,8 @@
 """Vergleicht die von COLMAP gefundene Kamerafahrt mit der wahren Fahrt des Beispielraums.
 
-    python genauigkeit.py <projektordner>
+    python genauigkeit.py <projektordner> [wahrheit.json]
+
+Ohne zweite Angabe: beispiel/<Videoname>.wahrheit.json, sonst die des 360-Beispielraums.
 
 COLMAP kennt weder Maßstab noch Ursprung. Deshalb wird die gefundene Fahrt erst per Ähnlichkeits-
 transformation (Drehung, Verschiebung, Maßstab; Umeyama) auf die wahre gelegt, dann der mittlere
@@ -52,4 +54,22 @@ def check(project: Path, truth_file: Path) -> dict:
 
 if __name__ == "__main__":
     proj = Path(sys.argv[1])
-    print(check(proj, Path(__file__).parent / "beispiel" / "beispielraum.wahrheit.json"))
+    here = Path(__file__).parent / "beispiel"
+    if len(sys.argv) > 2:
+        truth = Path(sys.argv[2])
+    else:
+        video = Path(json.loads((proj / "projekt.json").read_text(encoding="utf-8"))["video"])
+        truth = here / f"{video.stem}.wahrheit.json"
+        if not truth.exists():
+            truth = here / "beispielraum.wahrheit.json"
+    out = check(proj, truth)
+    t = json.loads(truth.read_text(encoding="utf-8"))
+    if t.get("brennweite"):  # Handyvideo: geschätzte gegen wahre Brennweite (auf Arbeitsgröße umgerechnet)
+        steps = json.loads((proj / "projekt.json").read_text(encoding="utf-8"))["steps"]
+        k = steps["kamera"].get("result") or {}
+        w = steps["ansichten"]["result"]["width"]
+        true_f = t["brennweite"] * w / 1280
+        if k.get("brennweite"):
+            out["brennweite"] = {"geschaetzt": k["brennweite"], "wahr": round(true_f, 1),
+                                 "abweichung_prozent": round(100 * (k["brennweite"] / true_f - 1), 2)}
+    print(out)

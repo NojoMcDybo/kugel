@@ -1,6 +1,7 @@
 # Kugel
 
-Macht aus einem 360°-Video (Insta360 ONE RS) einen **Gaussian Splat**: einen Raum, durch den man sich frei bewegen kann.
+Macht aus einem Video einen **Gaussian Splat**: einen Raum, durch den man sich frei bewegen kann. Das Video kann ein
+360°-Video (Insta360 ONE RS) oder ein normales Handyvideo sein, oder es kommt live vom iPhone.
 Erster Prototyp für Windows, Phase 1 aus dem Projektplan „360° zu 4D“. Alles läuft lokal. Eine NVIDIA-Karte ist nicht nötig, die AMD-Karte reicht.
 
 ## Starten
@@ -15,8 +16,14 @@ Ein eigenes Fenster öffnet sich (Edge im App-Modus). Schließt du das Fenster, 
 
 ## So benutzt du es
 
-1. **Video hinzufügen**: die Aufnahme vorher in Insta360 Studio als 360°-MP4 exportieren. Kugel nimmt kein `.insv`, nur das fertige 2:1-Video.
-   Zum Ausprobieren gibt es den **Beispielraum**: ein künstlich gerendertes Zimmer mit bekannter Kamerafahrt.
+1. **Video hinzufügen**: Kugel erkennt selbst, ob es ein 360°-Video (2:1) oder ein normales Video ist.
+   - 360°: vorher in Insta360 Studio als MP4 exportieren. Kugel nimmt kein `.insv`, nur das fertige 2:1-Video.
+   - Handy: beliebiges Video, quer oder hochkant. iPhone-HDR wird automatisch auf normale Farben umgerechnet.
+   - Vom iPhone über die Notch geschickte Videos (Teilen › Notch oder LocalSend) erscheinen links unter
+     „Vom iPhone über die Notch“ und lassen sich mit einem Klick übernehmen.
+   - Zum Ausprobieren gibt es zwei **Beispiele**: ein künstlich gerendertes Zimmer, einmal als 360°-Video und einmal
+     als Handyvideo, jeweils mit bekannter Kamerafahrt.
+   **Oder live vom Handy aufnehmen** (siehe unten).
 2. **Qualität wählen**: Schnell, Ausgewogen oder Gründlich. Unter jeder Stufe steht, wie lange sie voraussichtlich dauert. Die Schätzung lernt aus jedem Lauf.
 3. **Splat bauen**: Kugel arbeitet fünf Schritte ab. In der Leiste unten siehst du den Fortschritt, und mit einem Klick auf einen Schritt siehst du sein Ergebnis.
    - **Video**: prüft das Format.
@@ -30,6 +37,28 @@ Ein eigenes Fenster öffnet sich (Edge im App-Modus). Schließt du das Fenster, 
    - Die fertige Datei liegt unter `aufnahmen\<Projekt>\splat\ergebnis.ply` und lässt sich in anderen Splat-Programmen öffnen.
 
 Wechselst du später die Qualität, rechnet Kugel nur die Schritte neu, die sich dadurch ändern.
+
+## Live vom Handy aufnehmen
+
+„Vom Handy aufnehmen“ öffnet eine große Vorschau mit Aufnahmeknopf, Bildzähler und einer Schärfe-Anzeige.
+Wird sie kurz, gehst du zu schnell. Es gibt zwei Wege:
+
+| Weg | Wie | Gut für |
+|---|---|---|
+| **Über die Notch** | Die Notch macht das iPhone zur Windows-Kamera „Notch iPhone“ (Notch › Einstellungen › iPhone › Webcam). Kugel öffnet diese Kamera selbst. Objektiv, Zoom und Licht stellst du in der Notch ein. | Alltag, wenn die Notch ohnehin läuft. 1280 × 720 |
+| **iPhone direkt** | Kugel zeigt einen QR-Code. Das iPhone öffnet damit eine Aufnahmeseite in Safari, der Aufnahmeknopf ist dann auch am iPhone. Braucht keine Notch. | Beste Bildqualität (1920 × 1080, kaum komprimiert) |
+
+Beim direkten Weg:
+- Beim ersten Öffnen warnt Safari vor der Verbindung, weil Kugel ein eigenes Zertifikat nutzt. Weiter geht es über Details › Diese Website besuchen.
+- Windows fragt einmal nach der Firewall. Dort „Private Netzwerke“ erlauben.
+- Die Adresse bleibt gleich, du kannst sie also als Lesezeichen auf den Home-Bildschirm legen.
+
+Beim Stopp setzt Kugel die Bilder zu einem Video zusammen und öffnet es als neue Aufnahme.
+
+Läuft die Notch, zeigt sie außerdem:
+- den Fortschritt jeder Berechnung, mit einem Knopf zum Abbrechen,
+- während einer Aufnahme einen Stopp-Knopf,
+- am Ende „Splat fertig“ und die Datei in der Ablage.
 
 ## Tipps für die Aufnahme
 
@@ -71,18 +100,21 @@ Python 3.14 mit numpy wird nur für den Beispielraum gebraucht (`demo_scene.py`)
 | `Kugel starten.cmd` | Startet Kugel ohne Konsolenfenster |
 | `kugel_app.py` | Startet den lokalen Server und das Fenster und beantwortet die Anfragen der Oberfläche |
 | `pipeline.py` | Die fünf Schritte, Qualitätsstufen, Zeitschätzung und Zwischenspeicher |
-| `tools.py` | Findet ffmpeg, COLMAP und Brush |
+| `tools.py` | Findet ffmpeg, COLMAP, Brush (und openssl für die direkte Handy-Verbindung) |
+| `capture.py` | Live-Aufnahme: nimmt Bilder an (aus dem Fenster oder vom iPhone), Handy-Server im WLAN mit eigenem Zertifikat |
+| `notch.py` | Anbindung an die Notch: Fortschritt als Live Activity, Ablage, Videos aus dem Empfangsordner |
 | `kugel_cli.py` | Dasselbe ohne Oberfläche: `python kugel_cli.py video.mp4 --stufe schnell` |
-| `demo_scene.py` | Rendert den Beispielraum (`beispiel\beispielraum.mp4`) samt echter Kamerafahrt |
+| `demo_scene.py` | Rendert den Beispielraum samt echter Kamerafahrt: 360° (`beispielraum.mp4`) oder mit `--flach` als Handyvideo (`handyvideo.mp4`) |
 | `genauigkeit.py` | Vergleicht die berechneten Kamerapositionen mit der echten Fahrt des Beispielraums |
 | `test_pipeline.py` | Schnelle Tests: `.venv\Scripts\python -m unittest test_pipeline -v` |
-| `web\` | Oberfläche (`index.html`, `app.js`, `viewer.js`, `app.css`) im nojo-Design |
+| `web\` | Oberfläche (`index.html`, `app.js`, `viewer.js`, `capture.js`, `app.css`) im nojo-Design, `handy.html` ist die Aufnahmeseite fürs iPhone |
 | `aufnahmen\` | Ein Ordner je Aufnahme mit allen Zwischenergebnissen und `protokoll.txt`. Entfernte Aufnahmen landen in `_papierkorb` |
 | `docs\ARCHITEKTUR.md` | Wie die Teile zusammenspielen |
 
 ## Grenzen dieses Prototyps
 
-- Bisher nur mit dem künstlichen Beispielraum getestet. Echte ONE-RS-Aufnahmen stehen noch aus.
+- Bisher nur mit dem künstlichen Beispielraum getestet, auch die Live-Aufnahme nur mit einem nachgespielten iPhone.
+  Echte Aufnahmen (ONE RS, iPhone in Safari, Notch-Kamera) stehen noch aus.
 - Statische Szenen, also Phase 1. Bewegte Personen verschmieren. Masken und 4D kommen später.
 - Die Kamerapositionen brauchen auf dem Prozessor einige Minuten. Mit dem Mac mini oder einer NVIDIA-Karte ginge das schneller.
 

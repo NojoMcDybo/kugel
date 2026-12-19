@@ -1,6 +1,7 @@
 # Architektur von Kugel
 
 Kugel ist ein kleiner Server auf dem eigenen PC (`127.0.0.1`), der eine Webseite in einem eigenen Fenster anzeigt.
+Eingang ist ein Video: 360° (2:1) oder normal (Handy). Es kommt als Datei oder entsteht live aus Bildern vom iPhone.
 Die eigentliche Rechenarbeit machen drei bewährte Programme: **ffmpeg** für das Video, **COLMAP** für die Kamerapositionen und **Brush** für das Training.
 Kugel verbindet sie, merkt sich jedes Zwischenergebnis und zeigt es an.
 
@@ -32,6 +33,30 @@ flowchart LR
 | `_leistung.json` | Gemessene Geschwindigkeit je Schritt (gleitender Mittelwert) | Die Zeitschätzung passt sich dem PC an |
 | `web/app.js` | Liste, Schrittleiste, Qualitätswahl, Ansicht je Schritt | Zeichnet nur, was sich geändert hat |
 | `web/viewer.js` | 3D-Ansicht: Punktwolke (three.js) und Splat (Spark), Kamerafahrt | Spark läuft mit WebGL2 auch auf AMD-Karten |
+
+## Handyvideos und Live-Aufnahme
+
+- **Normale Videos** laufen durch dieselben fünf Schritte. Schritt 3 bringt die Bilder nur auf die Arbeitsgröße, statt sie zu zerlegen.
+  COLMAP rechnet ohne Rig, schätzt den Blickwinkel des Objektivs mit (Startwert wie eine Handy-Hauptkamera) und nimmt pro Stufe mehr Bilder,
+  weil ein Handybild viel weniger sieht als ein 360°-Bild. Hochkant-Videos und iPhone-HDR werden beim Lesen berücksichtigt.
+- **Live-Aufnahme** (`capture.py`): Bilder kommen einzeln als JPEG an. Vorschau sind sie immer, gespeichert werden sie nur während der Aufnahme.
+  Beim Stopp setzt ffmpeg sie zu `aufnahme.mp4` zusammen, daraus wird eine normale Aufnahme.
+
+```mermaid
+flowchart LR
+  I1[iPhone<br>Notch-App oder Safari] -->|JPEG| N[Notch<br>Kamera „Notch iPhone“]
+  N -->|getUserMedia| W[Kugel-Fenster]
+  W -->|POST /api/aufnahme/bild| C[capture.py]
+  I2[iPhone Safari<br>Seite per QR-Code] -->|HTTPS im WLAN<br>POST /handy/schlüssel/bild| C
+  C -->|Stopp: ffmpeg| V[aufnahme.mp4] --> P[Pipeline]
+  P -.Fortschritt, fertig.-> NA[Notch: Live Activity + Ablage]
+```
+
+| Weg | Sicherheit |
+|---|---|
+| Über die Notch | Kugel sieht nur die Windows-Kamera. Kopplung und Schlüssel bleiben in der Notch |
+| Direkt | Zweiter Server im WLAN (Port 47832, HTTPS mit eigenem Zertifikat aus openssl). Er kennt nur die Handyseite und Bild-Uploads unter einem zufälligen Schlüssel. Die übrige App bleibt auf 127.0.0.1 |
+| Notch-Anzeige | Nur `127.0.0.1:47800`. Läuft die Notch nicht, passiert nichts |
 
 ## Warum die 360°-Bilder zerlegt werden
 

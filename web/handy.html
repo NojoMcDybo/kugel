@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#000000">
+<title>Kugel · Aufnahme</title>
+<style>
+  :root { --ink:#f5f5f7; --dim:#a1a1a6; --faint:#6e6e73; --accent:#75b8ff; --rec:#ff453a; --ok:#30d158;
+          --glass:rgba(30,30,33,.62); --ease:cubic-bezier(.2,.8,.2,1); --spring:cubic-bezier(.34,1.56,.64,1);
+          font-family:-apple-system, "SF Pro Text", system-ui, sans-serif; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html, body { margin:0; height:100%; background:#000; color:var(--ink); overflow:hidden; }
+  video { position:fixed; inset:0; width:100%; height:100%; object-fit:cover; background:#000; }
+  .glass { background:var(--glass); -webkit-backdrop-filter:blur(18px) saturate(170%); backdrop-filter:blur(18px) saturate(170%);
+           box-shadow:inset 0 1px 0 rgba(255,255,255,.16), inset 0 0 0 1px rgba(255,255,255,.08); }
+  .top { position:fixed; top:calc(env(safe-area-inset-top) + 10px); left:12px; right:12px; display:flex; gap:8px; align-items:center;
+         padding:8px 12px; border-radius:18px; font-size:13px; }
+  .top b { font-size:15px; letter-spacing:-.01em; }
+  .top .st { margin-left:auto; color:var(--dim); font-variant-numeric:tabular-nums; }
+  .dot { width:8px; height:8px; border-radius:50%; background:var(--faint); flex:none; }
+  .dot.ok { background:var(--ok); box-shadow:0 0 8px var(--ok); }
+  .dot.rec { background:var(--rec); box-shadow:0 0 10px var(--rec); animation:blink 1s infinite; }
+  @keyframes blink { 50% { opacity:.35; } }
+  .bottom { position:fixed; left:0; right:0; bottom:calc(env(safe-area-inset-bottom) + 18px); display:flex; flex-direction:column; align-items:center; gap:12px; }
+  .stats { display:flex; gap:8px; }
+  .pill { padding:7px 12px; border-radius:999px; font-size:13px; font-variant-numeric:tabular-nums; color:var(--dim); }
+  .pill b { color:var(--ink); }
+  .sharp { width:180px; height:3px; border-radius:2px; background:rgba(255,255,255,.14); overflow:hidden; }
+  .sharp i { display:block; height:100%; width:0; background:#fff; transition:width .2s var(--ease), background .2s; }
+  .sharp.low i { background:#ffb340; }
+  .hint { min-height:18px; font-size:13px; color:var(--dim); text-shadow:0 1px 6px #000; text-align:center; padding:0 20px; }
+  .hint.warn { color:#ffb340; }
+  .row { display:flex; align-items:center; gap:22px; }
+  .rec { width:78px; height:78px; border-radius:50%; border:4px solid #fff; background:transparent; padding:0; display:grid; place-items:center; }
+  .rec i { width:60px; height:60px; border-radius:50%; background:var(--rec); transition:all .35s var(--spring); }
+  .rec.on i { width:30px; height:30px; border-radius:8px; }
+  .side { width:52px; height:52px; border-radius:50%; border:0; color:var(--ink); display:grid; place-items:center; font-size:12px; }
+  .side svg { width:22px; height:22px; }
+  .start { position:fixed; inset:0; display:grid; place-items:center; padding:30px; text-align:center; background:#000; }
+  .start h1 { font-size:26px; letter-spacing:-.02em; margin:0 0 10px; }
+  .start p { color:var(--dim); line-height:1.5; margin:0 0 24px; font-size:15px; }
+  .btn { border:0; border-radius:14px; padding:14px 26px; font:inherit; font-size:16px; font-weight:600; background:var(--accent); color:#001a33; }
+  .err { color:#ff7971; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<video id="v" playsinline muted autoplay></video>
+<div class="top glass"><span class="dot" id="dot"></span><b>Kugel</b><span id="lens"></span><span class="st" id="st">verbindet …</span></div>
+<div class="bottom">
+  <div class="hint" id="hint">Langsam gehen, Handy quer halten, Raum ruhig abschwenken</div>
+  <div class="sharp" id="sharp" title="Schärfe"><i></i></div>
+  <div class="stats"><span class="pill glass"><b id="n">0</b> Bilder</span><span class="pill glass" id="t">0:00</span></div>
+  <div class="row">
+    <button class="side glass" id="flip" aria-label="Objektiv wechseln"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h3l2-2h6l2 2h3v11H4z"/><path d="M9.5 12.5a3 3 0 0 1 5-1.5M14.5 14.5a3 3 0 0 1-5 1.5"/><path d="M14.5 9.5v2h-2M9.5 17.5v-2h2"/></svg></button>
+    <button class="rec" id="rec" aria-label="Aufnahme starten"><i></i></button>
+    <span class="side" aria-hidden="true"></span>
+  </div>
+</div>
+<div class="start" id="start">
+  <div>
+    <h1>Raum aufnehmen</h1>
+    <p>Die Kamera schickt ihre Bilder direkt an Kugel auf dem PC. Dort siehst du die Aufnahme live, danach baut Kugel den Splat.</p>
+    <button class="btn" id="go">Kamera starten</button>
+    <p class="err" id="err" hidden></p>
+  </div>
+</div>
+<script>
+const $ = (s) => document.querySelector(s);
+const client = Math.random().toString(36).slice(2, 10);
+const RATE = 6;          // Bilder je Sekunde an den PC
+const QUALITY = 0.9;
+let stream, track, cams = [], camIdx = 0, active = false, inflight = 0, wake = null, lastSend = 0;
+let started = 0, best = 0, sizeAtStart = null;
+const canvas = document.createElement("canvas");
+const small = document.createElement("canvas"); small.width = 160; small.height = 90;
+
+async function openCam() {
+  stream?.getTracks().forEach((t) => t.stop());
+  const id = cams[camIdx]?.deviceId;
+  stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: {
+    ...(id ? { deviceId: { exact: id } } : { facingMode: "environment" }),
+    width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } } });
+  track = stream.getVideoTracks()[0];
+  $("#v").srcObject = stream;
+  await $("#v").play();
+  const s = track.getSettings();
+  $("#lens").textContent = ` · ${s.width}×${s.height}`;
+}
+
+async function begin() {
+  try {
+    await openCam();
+    const all = await navigator.mediaDevices.enumerateDevices();
+    cams = all.filter((d) => d.kind === "videoinput" && !/front|vorder/i.test(d.label));
+    camIdx = Math.max(0, cams.findIndex((d) => d.deviceId === track.getSettings().deviceId));
+    $("#flip").hidden = cams.length < 2;
+    $("#start").hidden = true;
+    try { wake = await navigator.wakeLock?.request("screen"); } catch {}
+    loop();
+  } catch (e) {
+    $("#err").hidden = false;
+    $("#err").textContent = "Kamera nicht verfügbar: " + (e.message || e) + ". In Safari: aA › Website-Einstellungen › Kamera erlauben.";
+  }
+}
+
+function sharpness() {
+  // Kantenstärke auf einem kleinen Bild (Laplace-Varianz): fällt sie stark, ist das Bild verwischt
+  const c = small.getContext("2d", { willReadFrequently: true });
+  c.drawImage($("#v"), 0, 0, 160, 90);
+  const d = c.getImageData(0, 0, 160, 90).data;
+  let sum = 0, sq = 0, n = 0;
+  for (let y = 1; y < 89; y += 2) for (let x = 1; x < 159; x += 2) {
+    const g = (i) => d[i] * 0.3 + d[i + 1] * 0.59 + d[i + 2] * 0.11;
+    const i = (y * 160 + x) * 4;
+    const l = 4 * g(i) - g(i - 4) - g(i + 4) - g(i - 640) - g(i + 640);
+    sum += l; sq += l * l; n++;
+  }
+  return sq / n - (sum / n) ** 2;
+}
+
+async function send() {
+  const v = $("#v");
+  if (!v.videoWidth || document.hidden) return;
+  canvas.width = v.videoWidth; canvas.height = v.videoHeight;
+  canvas.getContext("2d").drawImage(v, 0, 0);
+  const blob = await new Promise((r) => canvas.toBlob(r, "image/jpeg", QUALITY));
+  inflight++;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 4000);
+  try {
+    const r = await fetch(`bild?c=${client}`, { method: "POST", body: blob, signal: ctl.signal });
+    const j = await r.json();
+    show(j);
+  } catch { $("#st").textContent = "PC antwortet nicht"; $("#dot").className = "dot"; }
+  finally { clearTimeout(timer); inflight--; }
+}
+
+function show(j) {
+  active = j.aktiv && j.quelle === `handy:${client}`;
+  $("#dot").className = "dot " + (active ? "rec" : "ok");
+  $("#st").textContent = active ? "nimmt auf" : j.aktiv ? "PC nimmt von anderer Quelle auf" : "verbunden";
+  $("#rec").classList.toggle("on", active);
+  $("#n").textContent = active ? j.bilder : 0;
+  if (active && !started) started = Date.now() - (j.dauer || 0) * 1000;
+  if (!active) started = 0;
+  if (j.fehler === "drehung") {
+    $("#hint").textContent = "Bitte wieder so halten wie beim Start";
+    $("#hint").classList.add("warn");
+  }
+}
+
+function loop() {
+  const now = performance.now();
+  const sh = sharpness();
+  best = Math.max(best * 0.995, sh);
+  const rel = best ? sh / best : 0;
+  $("#sharp i").style.width = `${Math.round(Math.min(1, rel) * 100)}%`;
+  $("#sharp").classList.toggle("low", rel < 0.45);
+  if (!$("#hint").classList.contains("warn") || !active) {
+    $("#hint").classList.toggle("warn", active && rel < 0.45);
+    $("#hint").textContent = active ? (rel < 0.45 ? "Etwas langsamer, die Bilder verwischen" : "Gut so, weiter langsam gehen")
+      : "Langsam gehen, Handy quer halten, Raum ruhig abschwenken";
+  }
+  if (started) {
+    const s = Math.floor((Date.now() - started) / 1000);
+    $("#t").textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+  } else $("#t").textContent = "0:00";
+  if (now - lastSend > 1000 / RATE && inflight < 2) { lastSend = now; send(); }
+  requestAnimationFrame(loop);
+}
+
+async function control(aktion) {
+  const r = await fetch(`steuern?c=${client}`, { method: "POST", body: JSON.stringify({ aktion }) });
+  show(await r.json().catch(() => ({})));
+}
+
+$("#go").onclick = begin;
+$("#rec").onclick = () => control(active ? "stopp" : "start");
+$("#flip").onclick = async () => { camIdx = (camIdx + 1) % cams.length; await openCam(); };
+document.addEventListener("visibilitychange", async () => {
+  if (!document.hidden && !wake) try { wake = await navigator.wakeLock?.request("screen"); } catch {}
+});
+fetch("zustand").then((r) => r.json()).then(() => { $("#st").textContent = "verbunden"; $("#dot").className = "dot ok"; })
+  .catch(() => { $("#st").textContent = "PC nicht erreichbar"; });
+</script>
+</body>
+</html>

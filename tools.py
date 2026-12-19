@@ -17,6 +17,8 @@ _CANDIDATES = {
     "colmap": ["colmap/bin/colmap.exe"],
     "brush": ["brush/brush_app.exe"],
 }
+# nur für die direkte Handy-Verbindung (eigenes HTTPS-Zertifikat); kommt mit Git für Windows
+_OPTIONAL = {"openssl": [r"C:\Program Files\Git\usr\bin\openssl.exe", r"C:\Program Files\Git\mingw64\bin\openssl.exe"]}
 
 LABELS = {"ffmpeg": "ffmpeg", "ffprobe": "ffprobe", "colmap": "COLMAP", "brush": "Brush"}
 
@@ -25,8 +27,8 @@ def find(name: str) -> str | None:
     env = os.environ.get(f"KUGEL_{name.upper()}")
     if env and Path(env).exists():
         return env
-    for rel in _CANDIDATES.get(name, []):
-        p = TOOLS_DIR / rel
+    for rel in _CANDIDATES.get(name, []) + _OPTIONAL.get(name, []):
+        p = TOOLS_DIR / rel  # absolute Pfade bleiben absolut
         if p.exists():
             return str(p)
     return shutil.which(name)

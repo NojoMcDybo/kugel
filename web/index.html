@@ -24,14 +24,19 @@
         <img src="/web/kugel.svg" alt="" width="30" height="30">
         <div>
           <div class="brand-name">Kugel</div>
-          <div class="brand-sub">360°-Video zu Gaussian Splat</div>
+          <div class="brand-sub">Video zu Gaussian Splat</div>
         </div>
       </header>
       <div class="n-eyebrow side-head">Aufnahmen</div>
       <div class="list n-scroll" id="list"></div>
+      <div class="inbox" id="inbox" hidden></div>
       <div class="side-actions">
         <button class="n-btn primary" id="add"><svg data-icon="plus"></svg>Video hinzufügen</button>
-        <button class="n-btn" id="example" title="Künstlicher Raum mit bekannter Kamerafahrt, zum Ausprobieren">Beispielraum</button>
+        <button class="n-btn" id="capture"><svg data-icon="video"></svg>Vom Handy aufnehmen</button>
+        <div class="ex-row">
+          <button class="n-btn" id="example" title="Künstlicher Raum, gefilmt mit einer 360-Kamera (bekannte Kamerafahrt)">Beispiel 360°</button>
+          <button class="n-btn" id="example-flat" title="Derselbe Raum als normales Handyvideo (bekannte Kamerafahrt)">Beispiel Handy</button>
+        </div>
       </div>
       <div class="tools" id="tools"></div>
     </aside>
@@ -55,6 +60,7 @@
       </div>
 
       <nav class="steps n-liquid panel" id="steps" hidden></nav>
+      <div class="quality cap-panel n-liquid panel" id="cap-panel" hidden></div>
     </main>
   </div>
   <div class="toast n-liquid panel" id="toast" hidden></div>

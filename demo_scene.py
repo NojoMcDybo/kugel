@@ -5,6 +5,9 @@ Kamerafahrt bekannt sind, dient das Video als Testfall für die ganze Kette (Bil
 und als Beispiel in der App, solange keine eigene Aufnahme da ist.
 
     .venv\\Scripts\\python demo_scene.py [ziel.mp4] [--sekunden 15] [--fps 12] [--breite 2048]
+    .venv\\Scripts\\python demo_scene.py beispiel/handyvideo.mp4 --flach --sekunden 18 --fps 15 --breite 1280
+
+Mit --flach entsteht stattdessen ein normales Handyvideo (16:9, 65° Blickwinkel), das beim Gehen hin und her schwenkt.
 
 Schreibt das Video und daneben <name>.wahrheit.json mit der Kameraposition je Bild.
 """
@@ -80,8 +83,10 @@ def _slab(o, d, lo, hi):
     return t_in, ax_in, t_out, ax_out
 
 
-def render(eye, yaw, width):
-    """Ein equirektanguläres Bild (H x W x 3, 0..1) vom Augpunkt eye mit Blickrichtung yaw (Bogenmaß)."""
+HFOV = 65.0  # Blickwinkel des Handyvideos (Grad, waagerecht)
+
+
+def rays_equirect(yaw, width):
     h = width // 2
     j = (np.arange(width) + 0.5) / width
     i = (np.arange(h) + 0.5) / h
@@ -89,6 +94,30 @@ def render(eye, yaw, width):
     lat = (0.5 - i) * np.pi
     lon, lat = np.meshgrid(lon, lat)
     d = np.stack([np.cos(lat) * np.sin(lon), np.sin(lat), np.cos(lat) * np.cos(lon)], axis=-1).reshape(-1, 3)
+    return d, h
+
+
+def focal(width):
+    return width / 2 / np.tan(np.radians(HFOV) / 2)
+
+
+def rays_pinhole(yaw, pitch, width):
+    """Lochkamera 16:9, Blick nach yaw (um die Hochachse) und pitch (nach oben positiv)."""
+    h = width * 9 // 16
+    f = focal(width)
+    u, v = np.meshgrid(np.arange(width) + 0.5 - width / 2, np.arange(h) + 0.5 - h / 2)
+    x, y, z = u / f, -v / f, np.ones_like(u)
+    cp, sp = np.cos(pitch), np.sin(pitch)
+    y, z = y * cp + z * sp, -y * sp + z * cp
+    cy, sy = np.cos(yaw), np.sin(yaw)
+    x, z = x * cy + z * sy, -x * sy + z * cy
+    d = np.stack([x, y, z], axis=-1).reshape(-1, 3)
+    return d / np.linalg.norm(d, axis=1, keepdims=True), h
+
+
+def render(eye, yaw, width, flat=False, pitch=0.0):
+    """Ein Bild (H x W x 3) vom Augpunkt eye: equirektangulär (360°) oder als Handybild (flat)."""
+    d, h = rays_pinhole(yaw, pitch, width) if flat else rays_equirect(yaw, width)
     o = np.broadcast_to(eye, d.shape)
     # Raum von innen: Austritt aus dem Raumquader
     _, _, t_best, ax = _slab(o, d, *ROOM)
@@ -134,11 +163,12 @@ def main(argv=None):
     ap.add_argument("--sekunden", type=float, default=15)
     ap.add_argument("--fps", type=int, default=12)
     ap.add_argument("--breite", type=int, default=2048)
+    ap.add_argument("--flach", action="store_true", help="normales Handyvideo statt 360°")
     a = ap.parse_args(argv)
     out = Path(a.ziel)
     out.parent.mkdir(parents=True, exist_ok=True)
     n = int(a.sekunden * a.fps)
-    h = a.breite // 2
+    h = a.breite * 9 // 16 if a.flach else a.breite // 2
     enc = subprocess.Popen(
         [tool("ffmpeg"), "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
          "-s", f"{a.breite}x{h}", "-r", str(a.fps), "-i", "-", "-c:v", "libx264", "-crf", "16",
@@ -146,13 +176,19 @@ def main(argv=None):
     truth = []
     for k in range(n):
         eye, yaw = path(k / n)
-        enc.stdin.write(render(eye, yaw, a.breite).tobytes())
-        truth.append({"bild": k, "zeit": k / a.fps, "position": eye.round(4).tolist(), "blickrichtung": round(yaw, 5)})
+        pitch = 0.0
+        if a.flach:  # Handy schwenkt beim Gehen hin und her und zeigt leicht nach unten
+            yaw += 0.75 * np.sin(k / n * 2 * np.pi * 3)
+            pitch = -0.15 + 0.1 * np.sin(k / n * 2 * np.pi * 2)
+        enc.stdin.write(render(eye, yaw, a.breite, a.flach, pitch).tobytes())
+        truth.append({"bild": k, "zeit": k / a.fps, "position": eye.round(4).tolist(), "blickrichtung": round(float(yaw), 5),
+                      "neigung": round(float(pitch), 5)})
         print(f"\rBild {k + 1}/{n}", end="", flush=True)
     enc.stdin.close()
     enc.wait()
     print()
-    out.with_suffix(".wahrheit.json").write_text(json.dumps({"fps": a.fps, "bilder": truth}, indent=1), encoding="utf-8")
+    out.with_suffix(".wahrheit.json").write_text(json.dumps({"fps": a.fps, "flach": a.flach,
+        "brennweite": round(float(focal(a.breite)), 2) if a.flach else None, "bilder": truth}, indent=1), encoding="utf-8")
     return 0 if enc.returncode == 0 else 1
 
 

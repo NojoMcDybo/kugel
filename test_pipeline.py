@@ -103,6 +103,70 @@ class ProjectTest(unittest.TestCase):
         self.assertEqual(pl._ply_count(path), 1234)
 
 
+class FlatTest(unittest.TestCase):
+    """Normale Videos (Handy): eine Ansicht je Bild, mehr Bilder, eigene Größe."""
+
+    def test_effective_settings(self):
+        for k, p in pl.PRESETS.items():
+            e = pl.effective(p, "flach")
+            self.assertEqual(e["views"], [(0, 0)])
+            self.assertEqual(e["bilder"], p["flach"]["bilder"])
+            self.assertEqual(pl.effective(p, "360")["views"], p["views"])
+
+    def test_kind_changes_keys(self):
+        tmp = tempfile.TemporaryDirectory()
+        root = Path(tmp.name)
+        (root / "v.mp4").write_bytes(b"x")
+        p = pl.Project.create(root, root / "v.mp4")
+        r = pl.Runner(root / "_l.json")
+        k360 = r._key(p, "ansichten", pl.effective(pl.PRESETS["schnell"], "360"))
+        kflat = r._key(p, "ansichten", pl.effective(pl.PRESETS["schnell"], "flach"))
+        self.assertNotEqual(k360, kflat)
+        p.update("pruefen", status="done", result={"kind": "flach", "duration": 20, "width": 1920, "height": 1080, "fps": 30})
+        self.assertEqual(pl.kind_of(p), "flach")
+        self.assertGreater(r.estimate(p, "schnell")["kamera"], 0)
+        tmp.cleanup()
+
+    def test_tonemap_only_for_hdr(self):
+        self.assertEqual(pl.tonemap(False), "")
+        self.assertIn("tonemap", pl.tonemap(True))
+
+
+class CaptureTest(unittest.TestCase):
+    """Live-Aufnahme: Bilder nur während der Aufnahme speichern, gleiche Größe erzwingen."""
+
+    @staticmethod
+    def jpeg(w, h):
+        # kleinster gültiger JPEG-Kopf mit SOF0 (Größe), reicht für jpeg_size
+        sof = b"\xff\xc0\x00\x11\x08" + h.to_bytes(2, "big") + w.to_bytes(2, "big") + b"\x03" + b"\x01\x22\x00\x02\x11\x01\x03\x11\x01"
+        return b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00" + sof + b"\xff\xd9"
+
+    def test_jpeg_size(self):
+        import capture
+        self.assertEqual(capture.jpeg_size(self.jpeg(1920, 1080)), (1920, 1080))
+        self.assertIsNone(capture.jpeg_size(b"kein bild"))
+
+    def test_frames_only_while_recording(self):
+        import capture
+        with tempfile.TemporaryDirectory() as d:
+            c = capture.Capture(Path(d))
+            self.assertTrue(c.frame(self.jpeg(1280, 720), "a")["ok"])
+            self.assertEqual(c.frames, 0)                      # nur Vorschau
+            c.start("a")
+            c.frame(self.jpeg(1280, 720), "a")
+            c.frame(self.jpeg(1280, 720), "b")                 # andere Quelle: nur Vorschau
+            r = c.frame(self.jpeg(720, 1280), "a")             # gedreht: abgelehnt
+            self.assertEqual((c.frames, r.get("fehler")), (1, "drehung"))
+            self.assertEqual(c.latest(0, wait=0)[0], 4)
+            c.discard()
+            self.assertFalse(c.active)
+
+    def test_key_is_stable(self):
+        import capture
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(capture.Capture(Path(d)).key, capture.Capture(Path(d)).key)
+
+
 class ServerTest(unittest.TestCase):
     """Die App liefert Zustand und Dateien aus und lässt keine Pfade außerhalb der Projekte zu."""
 
@@ -118,6 +182,8 @@ class ServerTest(unittest.TestCase):
         (p.dir / "titelbild.jpg").write_bytes(b"jpg")
         app.load_projects()
         app.runner = pl.Runner(app.DATA / "_leistung.json")
+        import capture
+        app.cap = capture.Capture(app.DATA)
         cls.pid = p.id
         cls.srv = app.Server(("127.0.0.1", 0), app.Handler)
         cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
