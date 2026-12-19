@@ -6,7 +6,18 @@ Erster Prototyp für Windows, Phase 1 aus dem Projektplan „360° zu 4D“. All
 
 ## Starten
 
-Doppelklick auf **`Kugel starten.cmd`**. Oder im Terminal:
+Doppelklick auf **Kugel** auf dem Desktop oder im Startmenü, oder auf **`Kugel starten.cmd`**.
+Die Verknüpfung mit dem Kugel-Symbol (`kugel.ico`) legt dieser Befehl an:
+
+```powershell
+$sh = New-Object -ComObject WScript.Shell
+foreach ($d in [Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs')) {
+  $l = $sh.CreateShortcut("$d\Kugel.lnk"); $l.TargetPath = "$PWD\.venv\Scripts\pythonw.exe"
+  $l.Arguments = "`"$PWD\kugel_app.py`""; $l.WorkingDirectory = "$PWD"; $l.IconLocation = "$PWD\kugel.ico,0"; $l.Save()
+}
+```
+
+Oder im Terminal:
 
 ```powershell
 D:\Dev\kugel\.venv\Scripts\python.exe D:\Dev\kugel\kugel_app.py
