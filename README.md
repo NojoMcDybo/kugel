@@ -85,3 +85,7 @@ Python 3.14 mit numpy wird nur für den Beispielraum gebraucht (`demo_scene.py`)
 - Bisher nur mit dem künstlichen Beispielraum getestet. Echte ONE-RS-Aufnahmen stehen noch aus.
 - Statische Szenen, also Phase 1. Bewegte Personen verschmieren. Masken und 4D kommen später.
 - Die Kamerapositionen brauchen auf dem Prozessor einige Minuten. Mit dem Mac mini oder einer NVIDIA-Karte ginge das schneller.
+
+## Lizenz
+
+MIT, siehe [LICENSE](LICENSE). Die mitgelieferten Bibliotheken in `web/vendor` (Spark, three.js) haben ihre eigenen MIT-Lizenzen im jeweiligen Ordner. ffmpeg, COLMAP und Brush sind nicht enthalten und stehen unter ihren eigenen Lizenzen (siehe Tabelle oben).
