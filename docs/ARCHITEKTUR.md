@@ -1,0 +1,61 @@
+# Architektur von Kugel
+
+Kugel ist ein kleiner Server auf dem eigenen PC (`127.0.0.1`), der eine Webseite in einem eigenen Fenster anzeigt.
+Die eigentliche Rechenarbeit machen drei bewährte Programme: **ffmpeg** für das Video, **COLMAP** für die Kamerapositionen und **Brush** für das Training.
+Kugel verbindet sie, merkt sich jedes Zwischenergebnis und zeigt es an.
+
+```mermaid
+flowchart LR
+  V[360°-Video<br>2:1 MP4] --> P1[1 Video prüfen<br>ffprobe]
+  P1 --> P2[2 Bilder<br>ffmpeg blurdetect:<br>schärfstes je Abschnitt]
+  P2 --> P3[3 Ansichten<br>ffmpeg v360:<br>6–9 Kamerabilder je 360°-Bild]
+  P3 --> P4[4 Kamerapositionen<br>COLMAP: Merkmale, Rig,<br>Zuordnung, Global Mapper]
+  P4 --> P5[5 Splat<br>Brush auf der Grafikkarte]
+  P5 --> R[ergebnis.ply]
+  subgraph App
+    UI[Fenster<br>web/app.js + viewer.js] <-->|alle 0,6 s Zustand| S[kugel_app.py]
+    S --> PL[pipeline.py<br>ein Lauf zur Zeit]
+  end
+  PL -.steuert.-> P1 & P2 & P3 & P4 & P5
+  P4 -.Punktwolke.-> UI
+  P5 -.Zwischenstände.-> UI
+```
+
+## Die Teile
+
+| Teil | Aufgabe | Warum so |
+|---|---|---|
+| `kugel_app.py` | Server, Fenster (Edge im App-Modus), Dateiauswahl, Projekte hinzufügen, entfernen und umbenennen | Keine Installation nötig, nur Python-Standardbibliothek |
+| `pipeline.py`, `Project` | Ein Ordner je Aufnahme. `projekt.json` hält den Stand jedes Schritts | Bricht die App ab, bleibt alles Fertige erhalten |
+| `pipeline.py`, `Runner` | Arbeitet die Schritte ab, liest den Fortschritt aus den Programmen und schätzt die Restzeit | Es läuft immer nur eine Berechnung, damit sich COLMAP und Brush nicht gegenseitig bremsen |
+| Schlüssel je Schritt | Jeder Schritt merkt sich die Einstellungen, von denen er abhängt | Bei einer neuen Qualitätsstufe rechnet Kugel nur neu, was sich wirklich ändert |
+| `_leistung.json` | Gemessene Geschwindigkeit je Schritt (gleitender Mittelwert) | Die Zeitschätzung passt sich dem PC an |
+| `web/app.js` | Liste, Schrittleiste, Qualitätswahl, Ansicht je Schritt | Zeichnet nur, was sich geändert hat |
+| `web/viewer.js` | 3D-Ansicht: Punktwolke (three.js) und Splat (Spark), Kamerafahrt | Spark läuft mit WebGL2 auch auf AMD-Karten |
+
+## Warum die 360°-Bilder zerlegt werden
+
+COLMAP rechnet mit normalen Kamerabildern. Deshalb zerlegt Kugel jedes 360°-Bild in einen Ring aus Ansichten mit 90° Blickwinkel.
+Diese Ansichten gehören fest zusammen: Sie sind im selben Augenblick am selben Ort entstanden. Kugel sagt das COLMAP als sogenanntes **Rig**.
+Dadurch findet COLMAP nur eine Position je 360°-Bild statt sechs voneinander unabhängige, was die Berechnung stabiler und genauer macht.
+Beim Beispielraum lagen die berechneten Positionen im Mittel 6 cm neben der echten Fahrt, auf einem Weg von 12,5 m.
+
+## Fortschritt und Laden
+
+- Jeder Schritt meldet seinen Fortschritt: in der Schrittleiste als Lichtstrich, an der Aufnahme in der Liste und als Karte im Bereich des Schritts.
+- Brush meldet selbst keinen Fortschritt. Kugel lässt es deshalb regelmäßig Zwischenstände speichern und rechnet dazwischen hoch.
+  Jeder Zwischenstand erscheint sofort in der 3D-Ansicht.
+- Große Dateien wie den Splat lädt die Ansicht mit eigener Fortschrittsanzeige. Die Anzeige erscheint dort, wo der Splat erscheinen wird, und nicht als Fenster über allem.
+
+## Ordner einer Aufnahme
+
+| Pfad | Inhalt |
+|---|---|
+| `projekt.json` | Name, Video, Qualitätsstufe, Stand und Ergebnis jedes Schritts |
+| `titelbild.jpg` | Mittleres Bild des Videos |
+| `bilder\`, `vorschau\` | Ausgewählte 360°-Bilder in voller Größe und als kleine Vorschau, dazu `auswahl.json` mit der Schärfe |
+| `colmap\images\v0 … v8\` | Die Ansichten je Blickrichtung |
+| `colmap\sparse\0\` | Kamerapositionen und Punkte (COLMAP-Format, das Brush direkt liest) |
+| `vorschau_punkte.json` | Verkleinerte Punktwolke und Kameraweg für die Anzeige |
+| `splat\ergebnis.ply` | Der fertige Gaussian Splat |
+| `protokoll.txt` | Alles, was die Programme ausgegeben haben |

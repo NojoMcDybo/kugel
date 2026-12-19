@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <title>Kugel</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="/web/kugel.svg">
+  <link rel="stylesheet" href="/web/nojo/nojo-ui.css">
+  <link rel="stylesheet" href="/web/app.css">
+  <script type="importmap">
+    { "imports": {
+        "three": "/web/vendor/three/three.module.js",
+        "three/addons/": "/web/vendor/three/addons/",
+        "spark": "/web/vendor/spark/spark.module.js"
+    } }
+  </script>
+  <script src="/web/nojo/nojo-ui.js" defer></script>
+  <script type="module" src="/web/app.js"></script>
+</head>
+<body class="n-window">
+  <div class="app">
+    <aside class="side">
+      <header class="brand">
+        <img src="/web/kugel.svg" alt="" width="30" height="30">
+        <div>
+          <div class="brand-name">Kugel</div>
+          <div class="brand-sub">360°-Video zu Gaussian Splat</div>
+        </div>
+      </header>
+      <div class="n-eyebrow side-head">Aufnahmen</div>
+      <div class="list n-scroll" id="list"></div>
+      <div class="side-actions">
+        <button class="n-btn primary" id="add"><svg data-icon="plus"></svg>Video hinzufügen</button>
+        <button class="n-btn" id="example" title="Künstlicher Raum mit bekannter Kamerafahrt, zum Ausprobieren">Beispielraum</button>
+      </div>
+      <div class="tools" id="tools"></div>
+    </aside>
+
+    <main class="stage" id="stage">
+      <section class="view" id="view"></section>
+
+      <div class="topbar n-liquid panel" id="topbar" hidden>
+        <div class="title" id="title" title="Doppelklick zum Umbenennen"></div>
+        <div class="facts" id="facts"></div>
+        <button class="n-ico sm" id="folder" title="Ordner öffnen"><svg data-icon="folder"></svg></button>
+        <button class="n-ico sm danger" id="remove" title="Aufnahme entfernen (Papierkorb der App)"><svg data-icon="trash"></svg></button>
+      </div>
+
+      <div class="quality n-liquid panel" id="quality" hidden>
+        <div class="n-eyebrow">Qualität</div>
+        <div class="n-seg" id="presets"></div>
+        <div class="q-detail" id="q-detail"></div>
+        <div class="q-estimate" id="q-estimate"></div>
+        <button class="n-btn primary q-go" id="go">Splat bauen</button>
+      </div>
+
+      <nav class="steps n-liquid panel" id="steps" hidden></nav>
+    </main>
+  </div>
+  <div class="toast n-liquid panel" id="toast" hidden></div>
+</body>
+</html>

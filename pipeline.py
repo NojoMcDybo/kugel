@@ -1,0 +1,676 @@
+"""Die Kette vom 360-Video zum Gaussian Splat, in fünf Schritten.
+
+    1 pruefen     Video lesen (Auflösung, Bildrate, Dauer), 2:1-Format prüfen
+    2 bilder      scharfe Einzelbilder wählen (ffmpeg blurdetect, das schärfste je Zeitfenster)
+    3 ansichten   jedes 360-Bild in normale Kamerabilder zerlegen (ffmpeg v360, 90° Blickwinkel)
+    4 kamera      Kamerapositionen mit COLMAP: Merkmale, Rig (Ansichten eines Bildes sind fest verbunden),
+                  Zuordnung entlang der Zeit, globale Rekonstruktion
+    5 training    Gaussian Splat mit Brush trainieren (läuft auch auf AMD), Zwischenstände als PLY
+
+Jeder Schritt merkt sich seine Einstellungen. Ist ein Schritt mit denselben Einstellungen schon fertig,
+wird er übersprungen; ändert sich etwas, laufen er und alle folgenden neu. Fortschritt, Restzeit und
+Ergebnis jedes Schritts stehen im Zustand des Projekts, den die Oberfläche alle halbe Sekunde liest.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+import tools
+
+STEPS = ["pruefen", "bilder", "ansichten", "kamera", "training"]
+STEP_LABELS = {"pruefen": "Video", "bilder": "Bilder", "ansichten": "Ansichten", "kamera": "Kamerapositionen",
+               "training": "Splat"}
+
+# Qualitätsstufen. views: (Gierwinkel, Neigung) je Ansicht; 0° = Blickrichtung der Kamera.
+_RING6 = [(y, 0) for y in range(0, 360, 60)]
+_RING8 = [(y, 0) for y in range(0, 360, 45)]
+PRESETS = {
+    "schnell": {"label": "Schnell", "bilder": 36, "views": _RING6, "size": 640, "features": 4096,
+                "steps": 4000, "overlap": 6},
+    "ausgewogen": {"label": "Ausgewogen", "bilder": 72, "views": _RING6, "size": 960, "features": 6144,
+                   "steps": 12000, "overlap": 8},
+    "gruendlich": {"label": "Gründlich", "bilder": 140, "views": _RING8 + [(0, 90)], "size": 1280,
+                   "features": 8192, "steps": 30000, "overlap": 10},
+}
+DEFAULT_PRESET = "ausgewogen"
+
+# Startwerte für die Zeitschätzung (Sekunden je Einheit), werden nach jedem Lauf durch Messwerte ersetzt
+RATE_DEFAULTS = {"bilder": 0.07, "ansichten": 0.005, "kamera": 1.5, "training": 0.012}
+
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+class Cancelled(Exception):
+    pass
+
+
+class StepError(Exception):
+    """Fehler mit einer verständlichen Meldung für die Oberfläche."""
+
+
+def _hash(obj) -> str:
+    return hashlib.sha1(json.dumps(obj, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def units(step: str, preset: dict, info: dict | None, done: dict | None = None) -> float:
+    """Arbeitsmenge eines Schritts für die Zeitschätzung (Einheit je Schritt verschieden)."""
+    n = preset["bilder"]
+    if info and info.get("duration"):
+        n = min(n, max(8, int(info["duration"] * 3)))
+    if done and done.get("bilder", {}).get("result", {}).get("count"):
+        n = done["bilder"]["result"]["count"]
+    mpx = preset["size"] ** 2 / 1e6
+    if step == "pruefen":
+        return 0
+    if step == "bilder":
+        return (info or {}).get("duration", 30) * 3 * (info or {}).get("width", 3840) / 3840
+    if step == "ansichten":
+        return n * len(preset["views"]) * mpx * 4
+    if step == "kamera":
+        return n * len(preset["views"]) * mpx * 2
+    return preset["steps"] * max(0.25, mpx / 0.41)  # Trainingsschritte, normiert auf 640 × 640
+
+
+class Project:
+    """Ein Projekt = ein Video plus alle Zwischenergebnisse in einem Ordner."""
+
+    def __init__(self, folder: Path):
+        self.dir = folder.resolve()
+        self.lock = threading.Lock()
+        data = json.loads((folder / "projekt.json").read_text(encoding="utf-8"))
+        self.data = data
+        for s in STEPS:
+            st = data.setdefault("steps", {}).setdefault(s, {"status": "idle"})
+            if st.get("status") == "running":  # App wurde während eines Laufs beendet
+                st.update(status="error", detail="Unterbrochen, weil die App beendet wurde.")
+
+    @property
+    def id(self) -> str:
+        return self.dir.name
+
+    @staticmethod
+    def create(root: Path, video: Path, name: str | None = None) -> "Project":
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        slug = re.sub(r"[^a-z0-9]+", "-", (name or video.stem).lower()).strip("-")[:40] or "aufnahme"
+        folder = root / f"{stamp}-{slug}"
+        folder.mkdir(parents=True)
+        data = {"name": name or video.stem, "video": str(video), "created": time.time(), "preset": DEFAULT_PRESET,
+                "steps": {s: {"status": "idle"} for s in STEPS}}
+        (folder / "projekt.json").write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
+        return Project(folder)
+
+    def save(self):
+        with self.lock:
+            text = json.dumps(self.data, indent=1, ensure_ascii=False)
+        tmp = self.dir / "projekt.json.tmp"
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(self.dir / "projekt.json")
+
+    def step(self, s: str) -> dict:
+        return self.data["steps"][s]
+
+    def update(self, s: str, **kw):
+        with self.lock:
+            self.data["steps"][s].update(kw)
+
+    def public(self) -> dict:
+        with self.lock:
+            d = json.loads(json.dumps(self.data))
+        d["id"] = self.id
+        return d
+
+
+class Runner:
+    """Führt die Schritte eines Projekts nacheinander aus; immer nur ein Lauf gleichzeitig (Rechenleistung)."""
+
+    def __init__(self, rates_file: Path):
+        self.rates_file = rates_file
+        self.rates = dict(RATE_DEFAULTS)
+        if rates_file.exists():
+            try:
+                self.rates.update(json.loads(rates_file.read_text(encoding="utf-8")))
+            except ValueError:
+                pass
+        self.current: Project | None = None
+        self.proc: subprocess.Popen | None = None
+        self.cancel_flag = threading.Event()
+        self.thread: threading.Thread | None = None
+
+    # --- Steuerung -------------------------------------------------------------------------------------
+    def busy(self) -> bool:
+        return bool(self.thread and self.thread.is_alive())
+
+    def start(self, project: Project, preset_key: str, until: str = "training") -> bool:
+        if self.busy():
+            return False
+        project.data["preset"] = preset_key
+        self.cancel_flag.clear()
+        self.current = project
+        self.thread = threading.Thread(target=self._run, args=(project, preset_key, until), daemon=True)
+        self.thread.start()
+        return True
+
+    def cancel(self):
+        self.cancel_flag.set()
+        p = self.proc
+        if p and p.poll() is None:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True,
+                           creationflags=NO_WINDOW)
+
+    def estimate(self, project: Project, preset_key: str) -> dict:
+        """Geschätzte Sekunden je Schritt für eine Qualitätsstufe (bereits fertige Schritte zählen 0)."""
+        preset = PRESETS[preset_key]
+        info = project.step("pruefen").get("result")
+        out, total = {}, 0.0
+        for s in STEPS:
+            st = project.step(s)
+            if st.get("status") == "done" and st.get("key") == self._key(project, s, preset):
+                sec = 0.0
+            else:
+                sec = units(s, preset, info, project.data["steps"]) * self.rates.get(s, 0) + (2 if s == "pruefen" else 0)
+            out[s] = round(sec)
+            total += sec
+        out["gesamt"] = round(total)
+        return out
+
+    # --- Ablauf ----------------------------------------------------------------------------------------
+    def _key(self, project: Project, s: str, preset: dict) -> str:
+        """Einstellungen, von denen das Ergebnis eines Schritts abhängt (inklusive der vorherigen)."""
+        parts = {"video": project.data["video"]}
+        if STEPS.index(s) >= 1:
+            parts["bilder"] = preset["bilder"]
+        if STEPS.index(s) >= 2:
+            parts["views"] = preset["views"]
+            parts["size"] = preset["size"]
+        if STEPS.index(s) >= 3:
+            parts["features"] = preset["features"]
+            parts["overlap"] = preset["overlap"]
+        if STEPS.index(s) >= 4:
+            parts["steps"] = preset["steps"]
+        return _hash(parts)
+
+    def _run(self, project: Project, preset_key: str, until: str):
+        preset = PRESETS[preset_key]
+        fns = {"pruefen": self._pruefen, "bilder": self._bilder, "ansichten": self._ansichten,
+               "kamera": self._kamera, "training": self._training}
+        stale = False
+        for s in STEPS[: STEPS.index(until) + 1]:
+            key = self._key(project, s, preset)
+            st = project.step(s)
+            if not stale and st.get("status") == "done" and st.get("key") == key:
+                continue
+            stale = True
+            for later in STEPS[STEPS.index(s) + 1:]:  # alles danach ist veraltet
+                if project.step(later).get("status") != "idle":
+                    project.update(later, status="idle", progress=0, detail="", result=None, key=None)
+            t0 = time.time()
+            project.update(s, status="running", progress=0.0, detail="startet …", started=t0, result=None,
+                           eta=self.estimate(project, preset_key).get(s))
+            project.save()
+            try:
+                result = fns[s](project, preset, s)
+            except Cancelled:
+                project.update(s, status="cancelled", detail="Abgebrochen.", progress=0)
+                project.save()
+                break
+            except StepError as e:
+                project.update(s, status="error", detail=str(e))
+                project.save()
+                break
+            except FileNotFoundError as e:
+                project.update(s, status="error", detail=str(e))
+                project.save()
+                break
+            except Exception as e:  # unerwartet: Meldung zeigen statt still zu enden
+                project.update(s, status="error", detail=f"Unerwarteter Fehler: {e}")
+                project.save()
+                break
+            sec = time.time() - t0
+            project.update(s, status="done", progress=1.0, detail="", result=result, key=key,
+                           seconds=round(sec, 1), finished=time.time(), eta=0)
+            project.save()
+            self._learn(s, sec, units(s, preset, project.step("pruefen").get("result"), project.data["steps"]))
+        self.current = None
+        self.proc = None
+
+    def _learn(self, s: str, seconds: float, amount: float):
+        """Gemessene Geschwindigkeit merken, damit die nächste Schätzung stimmt (gleitender Mittelwert)."""
+        if amount <= 0 or seconds < 1:
+            return
+        rate = seconds / amount
+        old = self.rates.get(s, rate)
+        self.rates[s] = round(0.5 * old + 0.5 * rate, 6)
+        self.rates_file.write_text(json.dumps(self.rates, indent=1), encoding="utf-8")
+
+    def _check(self):
+        if self.cancel_flag.is_set():
+            raise Cancelled()
+
+    def _exec(self, cmd: list[str], on_line=None, cwd: Path | None = None, log: Path | None = None,
+              on_tick=None) -> int:
+        """Startet ein Werkzeug, liest seine Ausgabe zeilenweise (für Fortschritt) und ist abbrechbar."""
+        self._check()
+        logf = open(log, "a", encoding="utf-8", errors="replace") if log else None
+        if logf:
+            logf.write("\n$ " + " ".join(cmd) + "\n")
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=cwd,
+                                     creationflags=NO_WINDOW, text=True, encoding="utf-8", errors="replace",
+                                     bufsize=1)
+        stop = threading.Event()
+        if on_tick:  # für Werkzeuge ohne Fortschrittsausgabe (Brush): regelmäßig von außen nachsehen
+            def tick():
+                while not stop.wait(0.5):
+                    try:
+                        on_tick()
+                    except Exception:
+                        pass
+            threading.Thread(target=tick, daemon=True).start()
+        buf = ""
+        try:
+            while True:
+                ch = self.proc.stdout.read(1)
+                if not ch:
+                    break
+                if ch in "\r\n":
+                    if buf and on_line:
+                        on_line(buf)
+                    if buf and logf:
+                        logf.write(buf + "\n")
+                    buf = ""
+                else:
+                    buf += ch
+            if buf and on_line:
+                on_line(buf)
+            code = self.proc.wait()
+        finally:
+            stop.set()
+            if logf:
+                logf.close()
+        self._check()
+        return code
+
+    def _progress(self, project: Project, s: str, frac: float, detail: str):
+        st = project.step(s)
+        elapsed = time.time() - st.get("started", time.time())
+        eta = st.get("eta")
+        if frac > 0.04 and elapsed > 3:
+            eta = round(elapsed / frac - elapsed)
+        project.update(s, progress=round(max(0.0, min(1.0, frac)), 4), detail=detail, eta=eta)
+
+    # --- 1 Video prüfen --------------------------------------------------------------------------------
+    def _pruefen(self, project: Project, preset: dict, s: str) -> dict:
+        video = Path(project.data["video"])
+        if not video.exists():
+            raise StepError(f"Video nicht gefunden: {video}")
+        if video.suffix.lower() in (".insv", ".insp"):
+            raise StepError("Das ist eine Rohdatei der Insta360 (.insv). Bitte zuerst in Insta360 Studio als "
+                            "360-Video exportieren (MP4, 2:1) und dieses Video hinzufügen.")
+        r = subprocess.run([tools.tool("ffprobe"), "-v", "error", "-select_streams", "v:0", "-show_entries",
+                            "stream=width,height,r_frame_rate,nb_frames,codec_name:format=duration",
+                            "-of", "json", str(video)], capture_output=True, text=True, creationflags=NO_WINDOW)
+        if r.returncode != 0:
+            raise StepError("Das Video lässt sich nicht lesen.")
+        j = json.loads(r.stdout)
+        st = (j.get("streams") or [{}])[0]
+        w, h = int(st.get("width", 0)), int(st.get("height", 0))
+        num, den = (st.get("r_frame_rate") or "0/1").split("/")
+        fps = float(num) / float(den or 1)
+        dur = float(j.get("format", {}).get("duration", 0))
+        if not w or not h:
+            raise StepError("Im Video wurde keine Bildspur gefunden.")
+        if abs(w / h - 2) > 0.02:
+            raise StepError(f"Das Video ist {w} × {h} Pixel und damit kein 360-Video im 2:1-Format. "
+                            "Bitte in Insta360 Studio als 360-Video exportieren.")
+        thumb = project.dir / "titelbild.jpg"
+        subprocess.run([tools.tool("ffmpeg"), "-y", "-loglevel", "error", "-ss", f"{min(1.0, dur / 2):.2f}", "-i",
+                        str(video), "-frames:v", "1", "-vf", "scale=768:-1", "-q:v", "4", str(thumb)],
+                       creationflags=NO_WINDOW)
+        return {"width": w, "height": h, "fps": round(fps, 3), "duration": round(dur, 2),
+                "codec": st.get("codec_name"), "megapixel": round(w * h / 1e6, 1)}
+
+    # --- 2 scharfe Bilder wählen -----------------------------------------------------------------------
+    def _bilder(self, project: Project, preset: dict, s: str) -> dict:
+        info = project.step("pruefen")["result"]
+        dur, fps = info["duration"], info["fps"]
+        target = min(preset["bilder"], max(8, int(dur * 3)))
+        cand_rate = min(fps, max(1.0, 3 * target / dur))  # etwa drei Kandidaten je gewähltem Bild
+        expected = max(1, int(dur * cand_rate))
+        video = project.data["video"]
+        log = project.dir / "protokoll.txt"
+        blur: list[tuple[int, float, float]] = []  # (Index, Zeit, Unschärfe)
+        cur = {"n": None, "t": 0.0}
+
+        def on_line(line: str):
+            m = re.match(r"frame:\s*(\d+)\s+pts:\s*\S+\s+pts_time:([\d.]+)", line)
+            if m:
+                cur["n"], cur["t"] = int(m.group(1)), float(m.group(2))
+                if cur["n"] % 5 == 0:
+                    self._progress(project, s, 0.8 * cur["n"] / expected, f"Schärfe messen: Bild {cur['n']} von {expected}")
+                return
+            m = re.match(r"lavfi\.blur=([\d.]+)", line)
+            if m and cur["n"] is not None:
+                blur.append((cur["n"], cur["t"], float(m.group(1))))
+
+        vf = f"fps={cand_rate:.4f},scale=960:-2,blurdetect=block_width=32:block_height=32,metadata=print:file=-"
+        code = self._exec([tools.tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-i", video, "-vf", vf,
+                           "-f", "null", "-"], on_line, log=None)
+        if code != 0 or not blur:
+            raise StepError("Die Schärfe der Bilder ließ sich nicht messen (ffmpeg).")
+        # je Zeitfenster das schärfste Bild (kleinster Unschärfewert)
+        window = dur / target
+        chosen = {}
+        for n, t, b in blur:
+            k = min(target - 1, int(t / window))
+            if k not in chosen or b < chosen[k][2]:
+                chosen[k] = (n, t, b)
+        picks = sorted(chosen.values())
+        out, prev = project.dir / "bilder", project.dir / "vorschau"
+        for d in (out, prev):
+            shutil.rmtree(d, ignore_errors=True)
+            d.mkdir()
+        sel = "+".join(f"eq(n\\,{n})" for n, _, _ in picks)
+        graph = (f"[0:v]fps={cand_rate:.4f},select='{sel}',split=2[a][b];[b]scale=480:-2[t]")
+        total = len(picks)
+
+        def on_prog(line: str):
+            m = re.match(r"frame=(\d+)", line)
+            if m:
+                self._progress(project, s, 0.8 + 0.2 * int(m.group(1)) / total, f"Bilder speichern: {m.group(1)} von {total}")
+
+        code = self._exec([tools.tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y", "-i", video,
+                           "-filter_complex", graph, "-map", "[a]", "-fps_mode", "passthrough", "-q:v", "2",
+                           str(out / "f%04d.jpg"), "-map", "[t]", "-fps_mode", "passthrough", "-q:v", "5",
+                           str(prev / "f%04d.jpg"), "-progress", "pipe:1", "-nostats"], on_prog, log=log)
+        files = sorted(out.glob("f*.jpg"))
+        if code != 0 or not files:
+            raise StepError("Die Einzelbilder ließen sich nicht speichern (ffmpeg).")
+        blurs = [b for _, _, b in picks]
+        all_b = sorted(b for _, _, b in blur)
+        median = all_b[len(all_b) // 2]
+        meta = [{"datei": f.name, "zeit": round(t, 3), "unschaerfe": round(b, 3)} for f, (_, t, b) in zip(files, picks)]
+        (out / "auswahl.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
+        return {"count": len(files), "candidates": len(blur), "frames": meta,
+                "median_all": round(median, 3), "median_chosen": round(sorted(blurs)[len(blurs) // 2], 3)}
+
+    # --- 3 Ansichten -----------------------------------------------------------------------------------
+    def _ansichten(self, project: Project, preset: dict, s: str) -> dict:
+        src = project.dir / "bilder"
+        frames = sorted(src.glob("f*.jpg"))
+        img_root = project.dir / "colmap" / "images"
+        shutil.rmtree(project.dir / "colmap", ignore_errors=True)
+        img_root.mkdir(parents=True)
+        views = preset["views"]
+        size = preset["size"]
+        total = len(frames) * len(views)
+        done = 0
+        for k, (yaw, pitch) in enumerate(views):
+            d = img_root / f"v{k}"
+            d.mkdir()
+            yaw_ff = (yaw + 180) % 360 - 180  # ffmpeg erlaubt nur -180..180, gleiche Richtung
+            vf = f"v360=input=e:output=flat:yaw={yaw_ff}:pitch={pitch}:h_fov=90:v_fov=90:w={size}:h={size}:interp=cubic"
+            base = done
+
+            def on_prog(line: str, base=base, k=k):
+                m = re.match(r"frame=(\d+)", line)
+                if m:
+                    self._progress(project, s, (base + int(m.group(1))) / total,
+                                   f"Ansicht {k + 1} von {len(views)}: Bild {m.group(1)} von {len(frames)}")
+
+            code = self._exec([tools.tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y", "-start_number", "1",
+                               "-i", str(src / "f%04d.jpg"), "-vf", vf, "-q:v", "2", str(d / "f%04d.jpg"),
+                               "-progress", "pipe:1", "-nostats"], on_prog, log=project.dir / "protokoll.txt")
+            if code != 0:
+                raise StepError("Die Ansichten ließen sich nicht erzeugen (ffmpeg v360).")
+            done += len(frames)
+        return {"views": [{"yaw": y, "pitch": p} for y, p in views], "size": size, "count": total,
+                "per_frame": len(views)}
+
+    # --- 4 Kamerapositionen ----------------------------------------------------------------------------
+    def _kamera(self, project: Project, preset: dict, s: str) -> dict:
+        root = project.dir / "colmap"
+        db = root / "database.db"
+        for p in (db, root / "sparse"):
+            if p.is_dir():
+                shutil.rmtree(p)
+            elif p.exists():
+                p.unlink()
+        views = project.step("ansichten")["result"]["views"]
+        size = project.step("ansichten")["result"]["size"]
+        n_img = project.step("ansichten")["result"]["count"]
+        f = size / 2  # 90° Blickwinkel: Brennweite = halbe Bildbreite
+        log = project.dir / "protokoll.txt"
+        colmap = tools.tool("colmap")
+        cpu = ["--FeatureExtraction.use_gpu", "0"]
+
+        # 4a Merkmale (SIFT) — 0 bis 45 %
+        def on_feat(line: str):
+            m = re.search(r"Processed file \[(\d+)/(\d+)\]", line) or re.search(r"\[(\d+)/(\d+)\]", line)
+            if m:
+                i, n = int(m.group(1)), int(m.group(2))
+                self._progress(project, s, 0.08 * i / n, f"Merkmale finden: Bild {i} von {n}")
+
+        code = self._exec([colmap, "feature_extractor", "--database_path", str(db), "--image_path",
+                           str(root / "images"), "--ImageReader.camera_model", "PINHOLE",
+                           "--ImageReader.single_camera_per_folder", "1",
+                           "--ImageReader.camera_params", f"{f},{f},{size / 2},{size / 2}",
+                           "--SiftExtraction.max_num_features", str(preset["features"]), *cpu], on_feat, log=log)
+        if code != 0:
+            raise StepError("COLMAP konnte keine Merkmale finden (feature_extractor).")
+
+        # 4b Rig: alle Ansichten eines 360-Bildes teilen sich den Aufnahmeort, nur die Richtung ist verschieden
+        rig = [{"cameras": [self._rig_cam(k, v) for k, v in enumerate(views)]}]
+        (root / "rig.json").write_text(json.dumps(rig, indent=1), encoding="utf-8")
+        self._progress(project, s, 0.09, "Ansichten zu einem Rig verbinden")
+        code = self._exec([colmap, "rig_configurator", "--database_path", str(db), "--rig_config_path",
+                           str(root / "rig.json")], log=log)
+        if code != 0:
+            raise StepError("COLMAP konnte die Ansichten nicht verbinden (rig_configurator).")
+
+        # 4c Zuordnung entlang der Zeit — 46 bis 75 %
+        def on_match(line: str):
+            m = re.search(r"Matching image \[(\d+)/(\d+)\]", line) or re.search(r"\[(\d+)/(\d+)\]", line)
+            if m:
+                i, n = int(m.group(1)), int(m.group(2))
+                self._progress(project, s, 0.09 + 0.76 * i / n, f"Bilder einander zuordnen: {i} von {n}")
+
+        code = self._exec([colmap, "sequential_matcher", "--database_path", str(db),
+                           "--FeatureMatching.use_gpu", "0", "--SequentialMatching.overlap", str(preset["overlap"]),
+                           "--SequentialMatching.expand_rig_images", "1",
+                           "--FeatureMatching.rig_verification", "1"], on_match, log=log)
+        if code != 0:
+            raise StepError("COLMAP konnte die Bilder nicht zuordnen (sequential_matcher).")
+
+        # 4d Rekonstruktion — 75 bis 97 %
+        sparse = root / "sparse"
+        sparse.mkdir()
+        stage = {"i": 0}
+        stages = ["Rotationen", "Verschiebungen", "Punkte", "Ausgleich", "Feinschliff"]
+
+        def on_map(line: str):
+            low = line.lower()
+            for k, word in enumerate(["rotation", "translation", "triangulat", "bundle", "retriangulat"]):
+                if word in low and k >= stage["i"]:
+                    stage["i"] = k
+                    self._progress(project, s, 0.85 + 0.12 * k / len(stages), f"Rekonstruktion: {stages[k]}")
+
+        code = self._exec([colmap, "global_mapper", "--database_path", str(db), "--image_path", str(root / "images"),
+                           "--output_path", str(sparse), "--GlobalMapper.gp_use_gpu", "0",
+                           "--GlobalMapper.ba_ceres_use_gpu", "0"], on_map, log=log)
+        model = self._largest_model(sparse)
+        if code != 0 or model is None:
+            # Rückfall auf den klassischen, schrittweisen Mapper
+            self._progress(project, s, 0.86, "Rekonstruktion: zweiter Versuch (schrittweise)")
+            shutil.rmtree(sparse, ignore_errors=True)
+            sparse.mkdir()
+            code = self._exec([colmap, "mapper", "--database_path", str(db), "--image_path", str(root / "images"),
+                               "--output_path", str(sparse)], on_map, log=log)
+            model = self._largest_model(sparse)
+        if model is None:
+            raise StepError("COLMAP hat keine Kamerapositionen gefunden. Häufige Ursachen: zu schnell gelaufen, "
+                            "zu wenig Struktur im Bild (weiße Wände, Schnee) oder zu wenige Bilder.")
+        if model.name != "0":  # Brush erwartet sparse/0
+            tmp = sparse / "_0"
+            model.rename(tmp)
+            for other in sparse.iterdir():
+                if other != tmp:
+                    shutil.rmtree(other, ignore_errors=True)
+            tmp.rename(sparse / "0")
+            model = sparse / "0"
+
+        # 4e Vorschau: Punktwolke als PLY und Kameraweg als JSON
+        self._progress(project, s, 0.98, "Vorschau der Punktwolke speichern")
+        txt = root / "txt"
+        shutil.rmtree(txt, ignore_errors=True)
+        txt.mkdir()
+        self._exec([colmap, "model_converter", "--input_path", str(model), "--output_path", str(txt),
+                    "--output_type", "TXT"], log=log)
+        points, centers, registered, up = self._read_txt(txt)
+        (project.dir / "vorschau_punkte.json").write_text(json.dumps({"punkte": points, "kameras": centers, "oben": up}),
+                                                          encoding="utf-8")
+        return {"registered": registered, "images": n_img, "points": len(points) // 6 if points else 0,
+                "share": round(registered / max(1, n_img), 3), "frames_on_path": len(centers)}
+
+    @staticmethod
+    def _rig_cam(k: int, view: dict) -> dict:
+        """Drehung Kamera <- Rig für eine Ansicht (COLMAP: x rechts, y unten, z vorne; Quaternion w,x,y,z)."""
+        cam = {"image_prefix": f"v{k}/"}
+        if k == 0:
+            cam["ref_sensor"] = True
+            return cam
+        yaw, pitch = math.radians(view["yaw"]), math.radians(view["pitch"])
+        # Rig = Ansicht 0. ffmpeg v360 dreht bei positivem yaw nach rechts, bei positivem pitch nach oben
+        # (gemessen am Beispielraum). In COLMAP-Achsen ist das rig_from_cam = Ry(yaw) * Rx(pitch).
+        qy = (math.cos(yaw / 2), 0.0, math.sin(yaw / 2) * YAW_SIGN, 0.0)       # Drehung um die y-Achse
+        qx = (math.cos(pitch / 2), math.sin(pitch / 2) * PITCH_SIGN, 0.0, 0.0)  # Drehung um die x-Achse
+        rig_from_cam = _qmul(qy, qx)
+        cam_from_rig = (rig_from_cam[0], -rig_from_cam[1], -rig_from_cam[2], -rig_from_cam[3])
+        cam["cam_from_rig_rotation"] = [round(v, 9) for v in cam_from_rig]
+        cam["cam_from_rig_translation"] = [0, 0, 0]
+        return cam
+
+    @staticmethod
+    def _largest_model(sparse: Path) -> Path | None:
+        best, best_size = None, 0
+        for m in sparse.iterdir() if sparse.exists() else []:
+            img = m / "images.bin"
+            if img.exists() and img.stat().st_size > best_size:
+                best, best_size = m, img.stat().st_size
+        return best
+
+    @staticmethod
+    def _read_txt(txt: Path):
+        """Punkte (x,y,z,r,g,b flach, höchstens 60 000) und Kameramittelpunkte der Ansicht 0 je Bild."""
+        pts = []
+        with open(txt / "points3D.txt", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("#") or not line.strip():
+                    continue
+                p = line.split()
+                pts.append((float(p[1]), float(p[2]), float(p[3]), int(p[4]), int(p[5]), int(p[6])))
+        step = max(1, len(pts) // 60000)
+        flat = []
+        for p in pts[::step]:
+            flat.extend((round(p[0], 4), round(p[1], 4), round(p[2], 4), p[3], p[4], p[5]))
+        centers, registered, up = [], 0, [0.0, 0.0, 0.0]
+        lines = [l for l in open(txt / "images.txt", encoding="utf-8") if not l.startswith("#")]
+        for i in range(0, len(lines) - 1, 2):
+            p = lines[i].split()
+            if len(p) < 10:
+                continue
+            registered += 1
+            if not p[9].startswith("v0/"):
+                continue
+            qw, qx, qy, qz, tx, ty, tz = map(float, p[1:8])
+            # Mittelpunkt = -R^T t
+            R = _qrot(qw, qx, qy, qz)
+            c = [-(R[0][j] * tx + R[1][j] * ty + R[2][j] * tz) for j in range(3)]
+            for j in range(3):  # "oben" der Kamera (-y im Kamerabild) in Weltkoordinaten
+                up[j] -= R[1][j]
+            centers.append({"name": p[9], "c": [round(v, 4) for v in c]})
+        centers.sort(key=lambda x: x["name"])
+        n = math.sqrt(sum(v * v for v in up)) or 1.0
+        return flat, centers, registered, [round(v / n, 5) for v in up]
+
+    # --- 5 Training ------------------------------------------------------------------------------------
+    def _training(self, project: Project, preset: dict, s: str) -> dict:
+        out = project.dir / "splat"
+        shutil.rmtree(out, ignore_errors=True)
+        out.mkdir()
+        steps = preset["steps"]
+        every = max(250, steps // 12)  # Zwischenstände: Fortschritt und Live-Vorschau zugleich
+        t0 = time.time()
+        seen = {"n": 0, "t": t0}
+
+        def snapshots():
+            return sorted(out.glob("zwischen_*.ply"), key=lambda p: int(re.findall(r"\d+", p.stem)[-1]))
+
+        def on_tick():
+            files = snapshots()
+            now = time.time()
+            if files:
+                n = int(re.findall(r"\d+", files[-1].stem)[-1])
+                if n != seen["n"]:
+                    seen.update(n=n, t=now)
+                    project.update(s, preview=files[-1].name)
+                # zwischen zwei Zwischenständen anhand der gemessenen Geschwindigkeit weiterzählen
+                rate = (seen["t"] - t0) / max(1, seen["n"])
+                guess = min(steps, seen["n"] + (now - seen["t"]) / max(1e-4, rate)) if seen["n"] else 0
+            else:
+                guess = 0
+            if guess:
+                self._progress(project, s, guess / steps, f"Training: Schritt {int(guess):,} von {steps:,}".replace(",", "."))
+            else:
+                self._progress(project, s, 0.0, "Training startet (Grafikkarte wird vorbereitet) …")
+
+        cache = project.dir.parent / "_brush_cache"  # Brush legt hier seine Grafikkarten-Abstimmung ab
+        cache.mkdir(exist_ok=True)
+        code = self._exec([tools.tool("brush"), str(project.dir / "colmap"), "--total-steps", str(steps),
+                           "--export-every", str(every), "--export-path", str(out),
+                           "--export-name", "zwischen_{iter}.ply", "--max-resolution", str(preset["size"]),
+                           "--eval-every", str(steps * 10)], cwd=cache, log=project.dir / "protokoll.txt",
+                          on_tick=on_tick)
+        files = snapshots()
+        if code != 0 or not files:
+            raise StepError("Brush hat das Training nicht abgeschlossen. Details stehen im Protokoll.")
+        final = out / "ergebnis.ply"
+        shutil.copyfile(files[-1], final)
+        for f in files[:-1]:  # nur ein paar Zwischenstände behalten (Platz)
+            if f not in files[:: max(1, len(files) // 3)]:
+                f.unlink()
+        size = final.stat().st_size
+        return {"file": "splat/ergebnis.ply", "splats": _ply_count(final), "megabyte": round(size / 1e6, 1),
+                "steps": steps, "snapshots": [f.name for f in snapshots()],
+                "steps_per_second": round(steps / max(1.0, time.time() - t0), 1)}
+
+
+# Vorzeichen der Drehungen zwischen ffmpeg v360 und COLMAP; per Test mit dem Beispielraum bestimmt.
+YAW_SIGN = 1.0
+PITCH_SIGN = 1.0
+
+
+def _qmul(a, b):
+    aw, ax, ay, az = a
+    bw, bx, by, bz = b
+    return (aw * bw - ax * bx - ay * by - az * bz, aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx, aw * bz + ax * by - ay * bx + az * bw)
+
+
+def _qrot(w, x, y, z):
+    return [[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]]
+
+
+def _ply_count(path: Path) -> int:
+    with open(path, "rb") as fh:
+        head = fh.read(4096).decode("latin-1", "replace")
+    m = re.search(r"element vertex (\d+)", head)
+    return int(m.group(1)) if m else 0

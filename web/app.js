@@ -1,0 +1,424 @@
+// Kugel – Oberfläche. Liest alle 600 ms den Zustand vom lokalen Server und zeichnet nur, was sich geändert hat.
+import { Viewer } from "/web/viewer.js";
+
+const $ = (s, el = document) => el.querySelector(s);
+const STEPS = ["pruefen", "bilder", "ansichten", "kamera", "training"];
+const LABEL = { pruefen: "Video", bilder: "Bilder", ansichten: "Ansichten", kamera: "Kamerapositionen", training: "Splat" };
+const ABOUT = {
+  pruefen: "Liest das Video und prüft, ob es ein 360-Video im 2:1-Format ist. Dauert nur einen Moment.",
+  bilder: "Misst die Schärfe vieler Einzelbilder und behält aus jedem Zeitabschnitt das schärfste. Unscharfe Bilder würden den Splat verwischen.",
+  ansichten: "Zerlegt jedes 360-Bild in normale Kamerabilder mit 90° Blickwinkel, ringsum wie ein Fächer. Damit kann COLMAP rechnen.",
+  kamera: "COLMAP sucht markante Punkte, ordnet sie über die Bilder zu und berechnet daraus, wo die Kamera bei jedem Bild stand. Die Ansichten eines 360-Bildes sind dabei fest miteinander verbunden.",
+  training: "Brush trainiert auf der Grafikkarte Millionen kleiner Farbwolken, bis sie aus jeder Kameraposition das Foto ergeben. Zwischenstände erscheinen live.",
+};
+const nf = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 1 });
+const st = {
+  z: null, p: null, id: localStorage.getItem("kugel.id"), step: null, manual: false,
+  icons: null, viewKey: "", viewer: null, pointsKey: "", splatKey: "", splatLoading: false,
+};
+
+// ---------- Hilfen ----------
+async function api(path, body) {
+  const r = await fetch(path, body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || j.fehler) throw new Error(j.fehler || `Fehler ${r.status}`);
+  return j;
+}
+const rest = (eta) => (eta == null ? "" : eta < 1 ? "gleich fertig" : `noch ${dur(eta)}`);
+function dur(s) {
+  if (s == null) return "–";
+  s = Math.round(s);
+  if (s < 1) return "fertig";
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.round(s / 60)} min`;
+  return `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`;
+}
+function esc(t) { return String(t ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+function toast(msg, ms = 4200) {
+  const t = $("#toast");
+  t.textContent = msg; t.hidden = false;
+  clearTimeout(toast.h); toast.h = setTimeout(() => (t.hidden = true), ms);
+}
+function icon(name) {
+  const i = st.icons?.icons?.[name];
+  if (!i) return "";
+  return `<svg viewBox="0 0 24 24" width="16" height="16" ${st.icons.attrs[i.kind] || ""}>${i.body}</svg>`;
+}
+function hydrateIcons(root = document) {
+  root.querySelectorAll("svg[data-icon]").forEach((el) => { el.outerHTML = icon(el.dataset.icon); });
+}
+const fileUrl = (rel, v = "") => `/dateien/${encodeURIComponent(st.id)}/${rel}${v ? `?v=${v}` : ""}`;
+
+// ---------- Liste ----------
+function renderList() {
+  const list = $("#list");
+  const items = st.z.projects;
+  if (!items.length) {
+    list.innerHTML = `<div class="list-empty">Noch keine Aufnahmen. Füge ein 360-Video hinzu oder probiere den Beispielraum.</div>`;
+    return;
+  }
+  list.innerHTML = items.map((p) => {
+    let dot = "", txt = "neu";
+    if (p.running) { dot = "run"; txt = `${LABEL[p.running]} · ${Math.round((p.progress || 0) * 100)} %`; }
+    else if (p.error) { dot = "err"; txt = `Fehler bei ${LABEL[p.error]}`; }
+    else if (p.last_done === "training") { dot = "done"; txt = "Splat fertig"; }
+    else if (p.last_done) { txt = `bis ${LABEL[p.last_done]}`; }
+    const meta = [txt, p.duration ? `${Math.round(p.duration)} s` : ""].filter(Boolean).join(" · ");
+    const thumb = p.thumb ? `style="background-image:url('/dateien/${encodeURIComponent(p.id)}/titelbild.jpg')"` : "";
+    return `<button class="item${p.id === st.id ? " active" : ""}" data-id="${esc(p.id)}">
+      <span class="thumb" ${thumb}></span>
+      <span><div class="name">${esc(p.name)}</div><div class="meta"><span class="dot ${dot}"></span>${esc(meta)}</div></span>
+      ${p.running ? `<span class="run-bar"><i style="width:${(p.progress || 0) * 100}%"></i></span>` : ""}
+    </button>`;
+  }).join("");
+}
+
+function renderTools() {
+  const miss = Object.entries(st.z.tools).filter(([, ok]) => !ok).map(([k]) => k);
+  $("#tools").textContent = miss.length ? `Es fehlen Werkzeuge: ${miss.join(", ")} (siehe README).` : "";
+}
+
+// ---------- Projekt ----------
+function autoStep(p) {
+  const s = p.steps;
+  return STEPS.find((k) => s[k].status === "running") || STEPS.find((k) => s[k].status === "error")
+    || [...STEPS].reverse().find((k) => s[k].status === "done") || "pruefen";
+}
+
+function renderProject() {
+  const p = st.p;
+  const has = !!p;
+  for (const id of ["#topbar", "#quality", "#steps"]) $(id).hidden = !has;
+  if (!has) return renderEmpty();
+  if (!st.manual) st.step = autoStep(p);
+  renderTopbar(p);
+  renderQuality(p);
+  renderSteps(p);
+  renderView(p);
+}
+
+function renderTopbar(p) {
+  const t = $("#title");
+  if (t.contentEditable !== "true") t.textContent = p.name;
+  const i = p.steps.pruefen.result;
+  const pills = [];
+  if (i) {
+    pills.push(`<span class="n-pill">${i.width} × ${i.height}</span>`, `<span class="n-pill">${nf.format(i.fps)} Bilder/s</span>`,
+      `<span class="n-pill">${nf.format(i.duration)} s</span>`);
+  }
+  if (p.steps.training.status === "done") pills.push(`<span class="n-pill ok">Splat fertig</span>`);
+  const html = pills.join("");
+  if ($("#facts").innerHTML !== html) $("#facts").innerHTML = html;
+}
+
+function renderQuality(p) {
+  const presets = st.z.presets;
+  const est = p.estimates;
+  const max = Math.max(...Object.values(est).map((e) => e.gesamt), 1);
+  const cur = p.preset || "ausgewogen";
+  const seg = $("#presets");
+  const segHtml = Object.entries(presets).map(([k, v]) =>
+    `<button data-k="${k}" class="${k === cur ? "active" : ""}" title="${esc(v.label)}: geschätzt ${dur(est[k].gesamt)}">
+      ${esc(v.label)}<span class="t">${est[k].gesamt < 1 ? "fertig" : "~" + dur(est[k].gesamt)}</span>
+      <span class="lb"><i style="width:${Math.max(4, (est[k].gesamt / max) * 100)}%"></i></span></button>`).join("");
+  if (seg.dataset.h !== segHtml) { seg.innerHTML = segHtml; seg.dataset.h = segHtml; }
+  const v = presets[cur];
+  $("#q-detail").innerHTML = `<b>${v.bilder}</b> Bilder · <b>${v.views}</b> Ansichten je Bild · <b>${v.size}</b> px<br><b>${nf.format(v.steps)}</b> Trainingsschritte`;
+  const e = est[cur];
+  const rows = STEPS.map((k) => {
+    const s = p.steps[k];
+    const val = s.status === "running" ? `läuft · ${rest(s.eta)}` : (e[k] < 1 && s.status === "done" ? "fertig" : `~${dur(e[k])}`);
+    return `<span class="k">${LABEL[k]}</span><span class="v">${val}</span>`;
+  }).join("");
+  const running = STEPS.some((k) => p.steps[k].status === "running");
+  // Während eines Laufs: Restzeit = laufender Schritt (gemessen) + noch ausstehende Schritte (geschätzt)
+  const left = running ? STEPS.reduce((a, k) => a + (p.steps[k].status === "running" ? p.steps[k].eta || 0
+    : p.steps[k].status === "done" ? 0 : e[k]), 0) : e.gesamt;
+  const totalTxt = left < 1 ? "fertig" : running ? (left < 1 ? "gleich fertig" : `noch ~${dur(left)}`) : `~${dur(left)}`;
+  $("#q-estimate").innerHTML = rows + `<span class="k">${running ? "Rest" : "Gesamt"}</span><span class="v total">${totalTxt}</span>` +
+    `<span class="hint">Geschätzt aus deinen bisherigen Läufen, wird mit jedem Lauf genauer.</span>`;
+  const go = $("#go");
+  const mine = st.z.busy && st.z.current === p.id;
+  const missing = Object.values(st.z.tools).some((ok) => !ok);
+  go.classList.toggle("stop", mine);
+  go.disabled = (!mine && (st.z.busy || missing)) || (!mine && e.gesamt < 1);
+  const anyDone = STEPS.slice(1).some((k) => p.steps[k].status === "done");
+  go.textContent = mine ? "Abbrechen" : st.z.busy ? "Andere Aufnahme rechnet" : e.gesamt < 1 ? "Fertig in dieser Qualität" : anyDone ? "Weiterbauen" : "Splat bauen";
+}
+
+function stepSub(s, k) {
+  if (s.status === "running") return `${Math.round((s.progress || 0) * 100)} % · ${rest(s.eta)}`;
+  if (s.status === "error") return "Fehler";
+  if (s.status === "cancelled") return "abgebrochen";
+  if (s.status === "done") {
+    const r = s.result || {};
+    const what = { pruefen: r.duration ? `${nf.format(r.duration)} s Video` : "", bilder: `${r.count} Bilder`,
+      ansichten: `${nf.format(r.count || 0)} Ansichten`, kamera: `${Math.round((r.share || 0) * 100)} % verortet`,
+      training: `${nf.format(r.splats || 0)} Splats` }[k];
+    return `${what} · ${dur(s.seconds)}`;
+  }
+  return "wartet";
+}
+
+function renderSteps(p) {
+  const nav = $("#steps");
+  if (!nav.children.length) {
+    nav.innerHTML = STEPS.map((k, i) => `<button class="step" data-step="${k}"><span class="lbl"><span class="num">${i + 1}</span>${LABEL[k]}</span><span class="sub"></span><span class="bar"><i></i></span></button>`).join("");
+  }
+  for (const b of nav.children) {
+    const k = b.dataset.step, s = p.steps[k];
+    b.className = `step ${s.status || "idle"}${k === st.step ? " sel" : ""}`;
+    $(".sub", b).textContent = stepSub(s, k);
+    $(".bar i", b).style.width = `${(s.status === "done" ? 1 : s.progress || 0) * 100}%`;
+  }
+}
+
+// ---------- Ansicht je Schritt ----------
+function busyCard(s, what) {
+  return `<div class="busy n-liquid panel"><div class="what">${esc(what)}</div><div class="how">${esc(s.detail || "")}${s.eta != null ? ` · ${rest(s.eta)}` : ""}</div><div class="track"><i style="width:${(s.progress || 0) * 100}%"></i></div></div>`;
+}
+function updateBusy(view, s) {
+  const b = $(".busy", view);
+  if (!b) return;
+  $(".how", b).textContent = `${s.detail || ""}${s.eta != null ? ` · ${rest(s.eta)}` : ""}`;
+  $(".track i", b).style.width = `${(s.progress || 0) * 100}%`;
+}
+
+function renderView(p) {
+  const view = $("#view");
+  const k = st.step, s = p.steps[k];
+  const resKey = JSON.stringify([p.id, k, s.status, s.finished || 0, s.preview || ""]);
+  view.classList.toggle("dim", s.status === "running" && !!s.result);
+  if (resKey === st.viewKey) { updateBusy(view, s); if (k === "training") splatInfo(s, s.result || {}); return; }
+  st.viewKey = resKey;
+  const full = k === "kamera" || k === "training";
+  view.classList.toggle("full", full);
+  if (!full) st.viewer?.detach();
+
+  if (s.status === "error" || s.status === "cancelled") {
+    view.innerHTML = `<div class="v-head"><h2>${LABEL[k]}</h2></div><div class="note err"><b>${s.status === "error" ? "Das hat nicht geklappt." : "Abgebrochen."}</b><br>${esc(s.detail)}<div class="log">${esc((p.log_tail || []).join("\n"))}</div></div>`;
+    return;
+  }
+  if (s.status !== "done" && !(k === "training" && s.preview)) {
+    view.classList.remove("full");
+    view.innerHTML = `<div class="v-head"><h2>${LABEL[k]}</h2><span class="sub">${s.status === "running" ? "läuft" : "noch nicht berechnet"}</span></div>
+      ${s.status === "running" ? busyCard(s, `${LABEL[k]} wird berechnet`) : ""}<p class="lead">${ABOUT[k]}</p>`;
+    return;
+  }
+  const r = s.result || {};
+  if (k === "pruefen") {
+    view.innerHTML = `<div class="v-head"><h2>Video</h2><span class="sub">${esc(p.video)}</span></div>
+      <div class="pano" style="background-image:url('${fileUrl("titelbild.jpg", s.finished)}')"></div>
+      <div class="tiles">
+        <div class="tile"><div class="k">Auflösung</div><div class="v">${r.width} × ${r.height}</div></div>
+        <div class="tile"><div class="k">Bildrate</div><div class="v">${nf.format(r.fps)}<small>Bilder/s</small></div></div>
+        <div class="tile"><div class="k">Dauer</div><div class="v">${nf.format(r.duration)}<small>s</small></div></div>
+        <div class="tile"><div class="k">Format</div><div class="v">2 : 1<small>360° ✓</small></div></div>
+      </div>`;
+  } else if (k === "bilder") {
+    const fr = r.frames || [];
+    const bs = fr.map((f) => f.unschaerfe), lo = Math.min(...bs), hi = Math.max(...bs);
+    view.innerHTML = `<div class="v-head"><h2>Bilder</h2><span class="sub">${r.count} von ${r.candidates} geprüften Bildern · je Zeitabschnitt das schärfste</span></div>
+      <div class="frames">${fr.map((f) => {
+        const sharp = hi > lo ? 1 - (f.unschaerfe - lo) / (hi - lo) : 1;
+        return `<div class="frame"><img loading="lazy" src="${fileUrl("vorschau/" + f.datei, s.finished)}" alt=""><div class="cap"><span>${nf.format(f.zeit)} s</span><span>Schärfe</span></div><span class="sharp" title="Unschärfe ${f.unschaerfe}"><i style="width:${Math.round(25 + 75 * sharp)}%"></i></span></div>`;
+      }).join("")}</div>`;
+  } else if (k === "ansichten") {
+    const n = p.steps.bilder.result?.count || 1;
+    view.innerHTML = `<div class="v-head"><h2>Ansichten</h2><span class="sub">${r.per_frame} Ansichten je 360-Bild · ${r.size} × ${r.size} px · ${nf.format(r.count)} insgesamt</span></div>
+      <div class="scrub"><span>Bild</span><input type="range" min="1" max="${n}" value="1" id="scrub"><span id="scrub-v">1 / ${n}</span></div>
+      <div class="views-grid" id="views" style="grid-template-columns:repeat(${Math.min(r.per_frame, 6)},1fr)"></div>`;
+    const draw = (i) => {
+      const f = `f${String(i).padStart(4, "0")}.jpg`;
+      $("#views").innerHTML = r.views.map((v, j) => `<figure><img src="${fileUrl(`colmap/images/v${j}/${f}`, s.finished)}" alt=""><figcaption>${v.pitch ? "oben" : `${v.yaw}°`}</figcaption></figure>`).join("");
+      $("#scrub-v").textContent = `${i} / ${n}`;
+    };
+    draw(1);
+    $("#scrub").addEventListener("input", (e) => draw(+e.target.value));
+  } else if (k === "kamera") {
+    showKamera(p, s, r);
+  } else if (k === "training") {
+    showSplat(p, s, r);
+  }
+}
+
+function viewer() {
+  if (!st.viewer) {
+    st.viewer = new Viewer();
+    st.viewer.onFlight = (on) => $("#fly")?.classList.toggle("on", on);
+  }
+  return st.viewer;
+}
+
+async function meta(p) {
+  const key = `${p.id}:${p.steps.kamera.finished}`;
+  if (st.metaKey !== key) {
+    st.meta = await (await fetch(`/dateien/${encodeURIComponent(p.id)}/vorschau_punkte.json?v=${p.steps.kamera.finished}`)).json();
+    st.metaKey = key;
+  }
+  return st.meta;
+}
+
+async function showKamera(p, s, r) {
+  const view = $("#view");
+  view.innerHTML = `<div class="overlay-info n-liquid panel"><div class="big">${nf.format(r.registered)} von ${nf.format(r.images)} Ansichten verortet</div>
+    <div class="small">${nf.format(r.points)} Punkte · ${r.frames_on_path} Aufnahmeorte auf dem Weg (blau)<br>Ziehen: drehen · Rechtsklick ziehen: verschieben · Mausrad: zoomen</div></div>`;
+  const v = viewer();
+  v.attach(view);
+  v.clear();
+  const m = await meta(p);
+  v.setScene(m);
+  v.showPoints(m);
+  st.splatKey = "";
+}
+
+function splatInfo(s, r) {
+  const el = $("#splat-info");
+  if (!el) return;
+  const live = s.status === "running";
+  const it = live ? `Zwischenstand während des Trainings · ${rest(s.eta)}` : `${nf.format(r.splats)} Splats · ${nf.format(r.megabyte)} MB · ${nf.format(r.steps_per_second)} Schritte/s`;
+  const html = `<div class="big">${live ? `Training ${Math.round((s.progress || 0) * 100)} %` : "Splat fertig"}</div><div class="small">${it}<br>Ziehen: drehen · Rechtsklick ziehen: verschieben · Mausrad: zoomen</div>`;
+  if (el.innerHTML !== html) el.innerHTML = html;
+}
+
+async function showSplat(p, s, r) {
+  const view = $("#view");
+  const live = s.status === "running";
+  const file = live ? `splat/${s.preview}` : r.file;
+  const key = `${p.id}:${file}:${s.finished || ""}`;
+  if (!view.querySelector(".canvas-host") || !$("#vt")) {
+    view.innerHTML = `<div class="overlay-info n-liquid panel" id="splat-info"></div>
+      <div class="viewer-tools n-liquid panel" id="vt">
+        <button class="n-btn" id="fly"><svg data-icon="play"></svg>Kamerafahrt</button>
+        <button class="n-btn" id="overview" title="Zurück zur Startansicht"><svg data-icon="refresh"></svg>Startansicht</button>
+        <button class="n-btn" id="open-folder"><svg data-icon="folder"></svg>Datei zeigen</button>
+      </div>`;
+    hydrateIcons(view);
+    $("#fly").onclick = () => (st.viewer.flight ? st.viewer.stopFlight() : st.viewer.playFlight());
+    $("#overview").onclick = () => st.viewer.fit();
+    $("#open-folder").onclick = () => api(`/api/ordner/${encodeURIComponent(p.id)}`).catch((e) => toast(e.message));
+    const v = viewer();
+    v.attach(view);
+    v.clear();
+    st.splatKey = "";
+  }
+  splatInfo(s, r);
+  if (key === st.splatKey || st.splatLoading) return;
+  st.splatKey = key;
+  st.splatLoading = true;
+  const v = viewer();
+  v.setScene(await meta(p));
+  const card = document.createElement("div");
+  card.className = "busy n-liquid panel";
+  card.innerHTML = `<div class="what">${live ? "Neuer Zwischenstand" : "Splat wird geladen"}</div><div class="how">0 MB</div><div class="track"><i></i></div>`;
+  if (!v.splat) view.append(card);
+  try {
+    await v.showSplat(fileUrl(file), (f, got) => {
+      $(".how", card).textContent = `${nf.format(Math.round(got / 1e5) / 10)} MB${f ? ` · ${Math.round(f * 100)} %` : ""}`;
+      $(".track i", card).style.width = `${f * 100}%`;
+    });
+  } catch (e) {
+    toast(`Splat ließ sich nicht laden: ${e.message}`);
+    st.splatKey = "";
+  } finally {
+    card.remove();
+    st.splatLoading = false;
+  }
+}
+
+function renderEmpty() {
+  st.viewer?.detach();
+  st.viewKey = "";
+  const view = $("#view");
+  view.classList.remove("full", "dim");
+  view.innerHTML = `<div class="empty"><img src="/web/kugel.svg" width="64" height="64" alt="">
+    <h1>Vom 360-Video zum begehbaren Raum</h1>
+    <p>Lauf mit der 360-Kamera langsam durch einen Raum und füge das Video hier hinzu. Kugel macht daraus einen Gaussian Splat, durch den du dich frei bewegen kannst.</p>
+    <div class="row"><button class="n-btn primary" id="add2">Video hinzufügen</button><button class="n-btn" id="example2">Beispielraum ausprobieren</button></div>
+    <ol><li>Insta360-Aufnahme in Insta360 Studio als 360-Video (MP4) exportieren</li><li>Video hinzufügen und Qualität wählen</li><li>„Splat bauen“: Bilder, Ansichten, Kamerapositionen, Training</li></ol></div>`;
+  $("#add2").onclick = addVideo;
+  $("#example2").onclick = addExample;
+}
+
+// ---------- Aktionen ----------
+async function select(id) {
+  if (id !== st.id) { st.manual = false; st.viewKey = ""; st.splatKey = ""; }
+  st.id = id;
+  localStorage.setItem("kugel.id", id || "");
+  await refresh();
+}
+async function addVideo() {
+  try {
+    const r = await api("/api/hinzufuegen", {});
+    if (r.id) await select(r.id);
+  } catch (e) { toast(e.message); }
+}
+async function addExample() {
+  try { const r = await api("/api/beispiel", {}); await select(r.id); } catch (e) { toast(e.message); }
+}
+
+async function refresh() {
+  try {
+    st.z = await api("/api/zustand");
+  } catch { return; }
+  if (st.id && !st.z.projects.some((p) => p.id === st.id)) st.id = null;
+  if (!st.id && st.z.projects.length) st.id = st.z.projects[0].id;
+  renderList();
+  renderTools();
+  st.p = st.id ? await api(`/api/projekt/${encodeURIComponent(st.id)}`).catch(() => null) : null;
+  renderProject();
+}
+
+function wire() {
+  $("#add").onclick = addVideo;
+  $("#example").onclick = addExample;
+  $("#list").addEventListener("click", (e) => { const b = e.target.closest(".item"); if (b) select(b.dataset.id); });
+  $("#steps").addEventListener("click", (e) => {
+    const b = e.target.closest(".step");
+    if (!b) return;
+    st.step = b.dataset.step;
+    st.manual = true;
+    renderProject();
+  });
+  $("#presets").addEventListener("click", async (e) => {
+    const b = e.target.closest("button[data-k]");
+    if (!b || !st.p) return;
+    st.p.preset = b.dataset.k;
+    renderQuality(st.p);
+    await api(`/api/stufe/${encodeURIComponent(st.id)}`, { stufe: b.dataset.k }).catch(() => {});
+  });
+  $("#go").onclick = async () => {
+    try {
+      if (st.z.busy && st.z.current === st.id) { await api("/api/abbrechen", {}); toast("Wird abgebrochen …"); }
+      else { st.manual = false; await api(`/api/start/${encodeURIComponent(st.id)}`, { stufe: st.p.preset }); }
+      await refresh();
+    } catch (e) { toast(e.message); }
+  };
+  $("#folder").onclick = () => api(`/api/ordner/${encodeURIComponent(st.id)}`).catch((e) => toast(e.message));
+  $("#remove").onclick = async () => {
+    if (!confirm(`„${st.p?.name}“ entfernen? Der Ordner wandert in aufnahmen\\_papierkorb und lässt sich dort wiederholen.`)) return;
+    try { await api(`/api/entfernen/${encodeURIComponent(st.id)}`, {}); st.id = null; await refresh(); } catch (e) { toast(e.message); }
+  };
+  const t = $("#title");
+  t.addEventListener("dblclick", () => { t.contentEditable = "true"; t.focus(); document.getSelection().selectAllChildren(t); });
+  const done = async () => {
+    if (t.contentEditable !== "true") return;
+    t.contentEditable = "false";
+    const name = t.textContent.trim();
+    if (name && name !== st.p?.name) await api(`/api/umbenennen/${encodeURIComponent(st.id)}`, { name }).catch(() => {});
+    refresh();
+  };
+  t.addEventListener("blur", done);
+  t.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); t.blur(); } if (e.key === "Escape") { t.textContent = st.p.name; t.blur(); } });
+}
+
+async function init() {
+  st.icons = await (await fetch("/web/nojo/nojo-icons.json")).json();
+  hydrateIcons();
+  wire();
+  await refresh();
+  window.nojo?.glassLight();
+  window.nojo?.liquid();
+  setInterval(refresh, 600);
+}
+init();
