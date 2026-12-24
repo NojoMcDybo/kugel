@@ -128,6 +128,16 @@ svg[data-icon] { width: 16px; height: 16px; flex: none; }
 .viewer-tools .n-btn { height: 32px; background: none; }
 .viewer-tools .n-btn:hover { background: var(--n-glass-hover); }
 .viewer-tools .n-btn.on { background: rgba(117,184,255,.18); color: #9bccff; }
+.nebel { display: flex; align-items: center; gap: 8px; padding: 0 12px; font-size: 11.5px; color: var(--n-dim); white-space: nowrap; }
+.nebel input { -webkit-appearance: none; appearance: none; width: 130px; height: 18px; margin: 0; background: none; cursor: pointer; }
+.nebel input::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: linear-gradient(90deg, rgba(255,255,255,.7), rgba(255,255,255,.22) 50%, rgba(117,184,255,.75)); }
+.nebel input::-webkit-slider-thumb { -webkit-appearance: none; width: 16px; height: 16px; margin-top: -6px; border-radius: 50%; background: #fff; box-shadow: 0 1px 5px rgba(0,0,0,.4); }
+.nebel input:focus-visible { outline: 2px solid var(--n-accent); outline-offset: 3px; border-radius: 9px; }
+.pieces { margin-top: 8px; display: grid; gap: 4px; }
+.piece { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 30px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.piece em { font-style: normal; color: var(--n-dim); margin-left: 8px; }
+.piece .used { color: var(--n-dim); font-size: 11.5px; }
+.piece .n-btn { height: 28px; font-size: 11.5px; }
 
 /* Laden dort, wo das Neue erscheint: kleine Karte in der Ecke des betroffenen Bereichs */
 .busy { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 300px; padding: 14px 16px 16px; border-radius: 16px; z-index: 6; }

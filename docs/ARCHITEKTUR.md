@@ -32,13 +32,19 @@ flowchart LR
 | Schlüssel je Schritt | Jeder Schritt merkt sich die Einstellungen, von denen er abhängt | Bei einer neuen Qualitätsstufe rechnet Kugel nur neu, was sich wirklich ändert |
 | `_leistung.json` | Gemessene Geschwindigkeit je Schritt (gleitender Mittelwert) | Die Zeitschätzung passt sich dem PC an |
 | `web/app.js` | Liste, Schrittleiste, Qualitätswahl, Ansicht je Schritt | Zeichnet nur, was sich geändert hat |
-| `web/viewer.js` | 3D-Ansicht: Punktwolke (three.js) und Splat (Spark), Kamerafahrt | Spark läuft mit WebGL2 auch auf AMD-Karten |
+| `web/viewer.js` | 3D-Ansicht: Punktwolke (three.js) und Splat (Spark), Startansicht, Kamerafahrt, Regler „Sauber ↔ Nebel“ | Spark läuft mit WebGL2 auch auf AMD-Karten |
 
 ## Handyvideos und Live-Aufnahme
 
 - **Normale Videos** laufen durch dieselben fünf Schritte. Schritt 3 bringt die Bilder nur auf die Arbeitsgröße, statt sie zu zerlegen.
   COLMAP rechnet ohne Rig, schätzt den Blickwinkel des Objektivs mit (Startwert wie eine Handy-Hauptkamera) und nimmt pro Stufe mehr Bilder,
   weil ein Handybild viel weniger sieht als ein 360°-Bild. Hochkant-Videos und iPhone-HDR werden beim Lesen berücksichtigt.
+- **Mapper:** Beim Handy zuerst der schrittweise, er ist im Beispielraum viel genauer (5,6 statt 156 cm). Verortet er weniger als
+  die Hälfte der Bilder, folgt der globale, und das Ergebnis mit mehr Bildern gewinnt. In der echten Zimmeraufnahme waren das
+  54 statt 23 Bilder im größten Stück.
+- **Zerfallene Aufnahmen:** Schritt 4 merkt sich alle Stücke ab drei Bildern mit ihrer Zeit im Video. Die Kamerapositionen der
+  nicht genutzten Stücke ab acht Bildern hebt er in `stuecke\` auf. `/api/stueck/<id>` macht daraus eine eigene Aufnahme mit fertigen
+  Schritten 1 bis 4. Neu rechnen wäre schlechter: Dabei zerfiel ein Stück mit 49 Bildern wieder in 36 und 27.
 - **Live-Aufnahme** (`capture.py`): Bilder kommen einzeln als JPEG an. Vorschau sind sie immer, gespeichert werden sie nur während der Aufnahme.
   Beim Stopp setzt ffmpeg sie zu `aufnahme.mp4` zusammen, daraus wird eine normale Aufnahme.
 
@@ -76,6 +82,16 @@ Daraus ergibt sich der Zustand:
 Eingestellt an einer echten Handyaufnahme, bei der COLMAP in drei Stücke zerfiel: Beide Bruchstellen werden gemeldet, ruhige Stellen nicht.
 Beim direkten Weg rechnet das iPhone und schickt die Punkte im Header `X-Spur` mit jedem Bild. Das Kugel-Fenster bekommt nur etwa 3 Vorschaubilder pro Sekunde, zu wenige zum Verfolgen; es zeichnet deshalb nur, was das iPhone geschickt hat.
 
+## Regler „Sauber ↔ Nebel“ (`web/viewer.js`)
+
+Spark rechnet für jeden Splat auf der Grafikkarte aus, ob er Nebel ist. Das wirkt sofort, die Datei bleibt unverändert.
+
+- **Nicht gesehen:** Kein Aufnahmeort (Stichprobe von 24) hatte den Splat im Bild. Gilt nur beim Handy, 360° sieht alles.
+- **Zu weit weg:** Er liegt deutlich weiter vom Kameraweg entfernt als fast alle echten Punkte (98 %).
+- **Größe zählt nicht:** Glatte Wände bestehen auch aus großen Splats. Eine Trennung nach Größe löschte die Zimmerwand.
+
+Links blendet der Regler diese Splats aus, rechts macht er sie länger, weicher und blasser.
+
 ## Warum die 360°-Bilder zerlegt werden
 
 COLMAP rechnet mit normalen Kamerabildern. Deshalb zerlegt Kugel jedes 360°-Bild in einen Ring aus Ansichten mit 90° Blickwinkel.
@@ -99,6 +115,7 @@ Beim Beispielraum lagen die berechneten Positionen im Mittel 6 cm neben der echt
 | `bilder\`, `vorschau\` | Ausgewählte 360°-Bilder in voller Größe und als kleine Vorschau, dazu `auswahl.json` mit der Schärfe |
 | `colmap\images\v0 … v8\` | Die Ansichten je Blickrichtung |
 | `colmap\sparse\0\` | Kamerapositionen und Punkte (COLMAP-Format, das Brush direkt liest) |
-| `vorschau_punkte.json` | Verkleinerte Punktwolke und Kameraweg für die Anzeige |
+| `stuecke\1`, `stuecke\2` … | Kamerapositionen der anderen Stücke, falls eine Handyaufnahme zerfallen ist |
+| `vorschau_punkte.json` | Verkleinerte Punktwolke, Kameraweg mit Blickrichtungen und Objektiv für die Anzeige |
 | `splat\ergebnis.ply` | Der fertige Gaussian Splat |
 | `protokoll.txt` | Alles, was die Programme ausgegeben haben |

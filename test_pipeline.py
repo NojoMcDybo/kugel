@@ -1,6 +1,7 @@
 """Schnelle Tests ohne ffmpeg/COLMAP/Brush:  .venv\\Scripts\\python -m unittest test_pipeline -v"""
 import json
 import math
+import shutil
 import struct
 import tempfile
 import threading
@@ -143,6 +144,60 @@ class FlatTest(unittest.TestCase):
         self.assertIn("tonemap", pl.tonemap(True))
 
 
+def fake_model(folder: Path, names: list[str]):
+    """images.bin wie von COLMAP: je Bild 64 Bytes Lage, Name mit 0-Byte, Punktzahl, 24 Bytes je Punkt."""
+    folder.mkdir(parents=True)
+    out = len(names).to_bytes(8, "little")
+    for i, n in enumerate(names):
+        out += bytes(64) + n.encode() + b"\0" + (i % 3).to_bytes(8, "little") + b"\xff" * (24 * (i % 3))
+    (folder / "images.bin").write_bytes(out)
+
+
+class PiecesTest(unittest.TestCase):
+    """Zerfallene Aufnahmen: welche Stücke es gibt und wann im Video sie liegen."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.sparse = self.dir / "sparse"
+        fake_model(self.sparse / "0", [f"v0/f{i:04d}.jpg" for i in range(30, 40)])
+        fake_model(self.sparse / "1", [f"v0/f{i:04d}.jpg" for i in (3, 1, 2)])
+        fake_model(self.sparse / "2", ["v0/f0050.jpg", "v0/f0051.jpg"])
+        self.selection = self.dir / "auswahl.json"
+        self.selection.write_text(json.dumps([{"datei": f"f{i:04d}.jpg", "zeit": i / 2} for i in range(1, 60)]))
+
+    def test_names_with_points_between(self):
+        self.assertEqual(pl.Runner._names(self.sparse / "1"), ["v0/f0003.jpg", "v0/f0001.jpg", "v0/f0002.jpg"])
+
+    def test_pieces(self):
+        got = pl.Runner._pieces(self.sparse, self.sparse / "0", self.selection)
+        self.assertEqual([p["bilder"] for p in got], [10, 3])  # zwei Bilder sind kein Stück
+        self.assertEqual([p["genutzt"] for p in got], [True, False])
+        self.assertEqual((got[1]["von"], got[1]["bis"], got[1]["zeit"]), (1, 3, [0.5, 1.5]))
+
+    def test_renumber_keeps_the_rest(self):
+        f = self.sparse / "1" / "images.bin"
+        before = f.read_bytes()
+        pl._renumber(f, {f"v0/f{i:04d}.jpg": f"v0/f{i + 60:04d}.jpg" for i in (1, 2, 3)})
+        self.assertEqual(pl.Runner._names(self.sparse / "1"), ["v0/f0063.jpg", "v0/f0061.jpg", "v0/f0062.jpg"])
+        pl._renumber(f, {f"v0/f{i + 60:04d}.jpg": f"v0/f{i:04d}.jpg" for i in (1, 2, 3)})
+        self.assertEqual(f.read_bytes(), before)
+
+    def test_preview_has_view_direction(self):
+        txt = self.dir / "colmap" / "txt"
+        txt.mkdir(parents=True)
+        (txt / "points3D.txt").write_text("1 1 2 3 10 20 30 0.5\n")
+        # eine Kamera ohne Drehung bei (0, 0, -2): schaut entlang +z, oben ist -y
+        (txt / "images.txt").write_text("1 1 0 0 0 0 0 2 1 v0/f0001.jpg\n\n")
+        (txt / "cameras.txt").write_text("1 PINHOLE 1280 720 900 900 640 360\n")
+        r = pl.write_preview(self.dir, True, 2)
+        self.assertEqual((r["registered"], r["share"], r["blickwinkel"]), (1, 0.5, 70.8))
+        d = json.loads((self.dir / "vorschau_punkte.json").read_text())
+        self.assertEqual(d["kameras"][0]["v"], [0, 0, 1])
+        self.assertEqual([abs(v) for v in d["kameras"][0]["c"]], [0, 0, 2])
+        self.assertEqual((d["oben"], d["objektiv"], d["flach"]), ([0, -1, 0], [900.0, 1280, 720], True))
+
+
 class CaptureTest(unittest.TestCase):
     """Live-Aufnahme: Bilder nur während der Aufnahme speichern, gleiche Größe erzwingen."""
 
@@ -223,6 +278,15 @@ class ServerTest(unittest.TestCase):
     def test_project_has_estimates(self):
         code, body = self.get(f"/api/projekt/{self.pid}")
         self.assertEqual(set(json.loads(body)["estimates"]), set(pl.PRESETS))
+
+    def test_unknown_piece_is_refused(self):
+        req = urllib.request.Request(f"{self.base}/api/stueck/{self.pid}", data=b'{"nr": 1}',
+                                     headers={"Content-Type": "application/json"})
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(req, timeout=5)
+        self.assertEqual(e.exception.code, 409)
+        self.assertIn("nicht bekannt", json.loads(e.exception.read())["fehler"])
+        e.exception.close()
 
     def test_files_and_traversal(self):
         self.assertEqual(self.get(f"/dateien/{self.pid}/titelbild.jpg"), (200, b"jpg"))

@@ -74,7 +74,7 @@ function renderList() {
     else if (p.last_done) { txt = `bis ${LABEL[p.last_done]}`; }
     const meta = [txt, p.duration ? `${Math.round(p.duration)} s` : ""].filter(Boolean).join(" · ");
     const thumb = p.thumb ? `style="background-image:url('/dateien/${encodeURIComponent(p.id)}/titelbild.jpg')"` : "";
-    return `<button class="item${p.id === st.id && !st.capture?.open ? " active" : ""}" data-id="${esc(p.id)}">
+    return `<button class="item${p.id === st.id && !st.capture?.open ? " active" : ""}" data-id="${esc(p.id)}" title="${esc(p.name)}">
       <span class="thumb" ${thumb}></span>
       <span class="txt"><div class="name">${p.kind ? `<span class="kind">${p.kind === "flach" ? "HANDY" : "360°"}</span>` : ""}${esc(p.name)}</div><div class="meta"><span class="dot ${dot}"></span><span class="mt">${esc(meta)}</span></div></span>
       ${p.running ? `<span class="run-bar"><i style="width:${(p.progress || 0) * 100}%"></i></span>` : ""}
@@ -281,18 +281,37 @@ function viewer() {
 async function meta(p) {
   const key = `${p.id}:${p.steps.kamera.finished}`;
   if (st.metaKey !== key) {
-    st.meta = await (await fetch(`/dateien/${encodeURIComponent(p.id)}/vorschau_punkte.json?v=${p.steps.kamera.finished}`)).json();
+    st.meta = await (await fetch(`/dateien/${encodeURIComponent(p.id)}/vorschau_punkte.json?v=${p.steps.kamera.finished}-2`)).json();
     st.metaKey = key;
   }
   return st.meta;
+}
+
+/** Zerfallene Aufnahme: welches Stück Kugel nutzt, und die anderen zum Weiterbauen als eigene Aufnahme. */
+function piecesHtml(list) {
+  const clock = (t) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
+  const why = "Meist liegt das an glatten, einfarbigen Wänden oder Türen im Bild oder an einem schnellen Schwenk. Dort langsamer gehen und etwas mit Muster mit ins Bild nehmen.";
+  if (typeof list[0] === "number") return `<div class="small warn">Die Aufnahme ist in ${list.length} Stücke zerfallen (${list.join(", ")} Bilder). Kugel nutzt das größte. ${why}</div>`;
+  const rows = list.map((s, i) => `<div class="piece"><span>${s.zeit ? `${clock(s.zeit[0])} bis ${clock(s.zeit[1])}` : `Bild ${s.von} bis ${s.bis}`}<em>${nf.format(s.bilder)} Bilder</em></span>
+    ${s.genutzt ? `<span class="used">Dieses Stück</span>` : s.modell ? `<button class="n-btn" data-stueck="${i}">Eigene Aufnahme</button>` : `<span class="used">${s.bilder < 8 ? "zu kurz" : "neu berechnen"}</span>`}</div>`).join("");
+  return `<div class="small warn">Die Aufnahme ist in ${list.length} Stücke zerfallen. ${why}</div><div class="pieces">${rows}</div>`;
 }
 
 async function showKamera(p, s, r) {
   const view = $("#view");
   view.innerHTML = `<div class="overlay-info n-liquid panel"><div class="big">${nf.format(r.registered)} von ${nf.format(r.images)} ${r.blickwinkel ? "Bildern" : "Ansichten"} verortet</div>
     <div class="small">${nf.format(r.points)} Punkte · ${r.frames_on_path} Aufnahmeorte auf dem Weg (blau)${r.blickwinkel ? ` · Objektiv ${nf.format(r.blickwinkel)}° breit` : ""}<br>Ziehen: drehen · Rechtsklick ziehen: verschieben · Mausrad: zoomen</div>
-    ${r.stuecke ? `<div class="small warn">Die Aufnahme ist in ${r.stuecke.length} Stücke zerfallen (${r.stuecke.join(", ")} Bilder). Kugel nutzt das größte${r.bereich ? `, Bild ${r.bereich[0]} bis ${r.bereich[1]}` : ""}.
-      Meist liegt das an glatten, einfarbigen Wänden oder Türen im Bild oder an einem schnellen Schwenk. Dort langsamer gehen und etwas mit Muster mit ins Bild nehmen.</div>` : ""}</div>`;
+    ${r.stuecke ? piecesHtml(r.stuecke) : ""}</div>`;
+  view.querySelectorAll("[data-stueck]").forEach((b) => {
+    b.onclick = async () => {
+      b.disabled = true;
+      b.textContent = "Wird angelegt …";
+      try {
+        const res = await api(`/api/stueck/${encodeURIComponent(p.id)}`, { nr: Number(b.dataset.stueck) });
+        await select(res.id);
+      } catch (e) { toast(e.message); b.disabled = false; b.textContent = "Eigene Aufnahme"; }
+    };
+  });
   const v = viewer();
   v.attach(view);
   v.clear();
@@ -321,11 +340,20 @@ async function showSplat(p, s, r) {
       <div class="viewer-tools n-liquid panel" id="vt">
         <button class="n-btn" id="fly"><svg data-icon="play"></svg>Kamerafahrt</button>
         <button class="n-btn" id="overview" title="Zurück zur Startansicht"><svg data-icon="refresh"></svg>Startansicht</button>
+        <label class="nebel" title="Links: Schlieren ausblenden. Mitte: wie trainiert. Rechts: Nebel als Stil."><span>Sauber</span><input type="range" id="nebel" min="0" max="1" step="0.01" aria-label="Sauber bis Nebel"><span>Nebel</span></label>
         <button class="n-btn" id="open-folder"><svg data-icon="folder"></svg>Datei zeigen</button>
       </div>`;
     hydrateIcons(view);
     $("#fly").onclick = () => (st.viewer.flight ? st.viewer.stopFlight() : st.viewer.playFlight());
     $("#overview").onclick = () => st.viewer.fit();
+    const fog = $("#nebel");
+    fog.value = localStorage.getItem("kugel.nebel") ?? "0.5";
+    fog.oninput = () => {
+      if (Math.abs(fog.value - 0.5) < 0.04) fog.value = 0.5; // Mitte rastet ein
+      localStorage.setItem("kugel.nebel", fog.value);
+      st.viewer.setNebel(Number(fog.value));
+    };
+    viewer().setNebel(Number(fog.value));
     $("#open-folder").onclick = () => api(`/api/ordner/${encodeURIComponent(p.id)}`).catch((e) => toast(e.message));
     const v = viewer();
     v.attach(view);
@@ -337,6 +365,8 @@ async function showSplat(p, s, r) {
   st.splatKey = key;
   st.splatLoading = true;
   const v = viewer();
+  if (st.splatId !== p.id) v.clear(); // andere Aufnahme: altes Bild und alten Blickpunkt nicht stehen lassen
+  st.splatId = p.id;
   v.setScene(await meta(p));
   const card = document.createElement("div");
   card.className = "busy n-liquid panel";

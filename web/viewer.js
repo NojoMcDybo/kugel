@@ -1,7 +1,44 @@
 // 3D-Ansicht für Punktwolke (COLMAP) und Gaussian Splat (Spark), eine gemeinsame Bühne.
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { SparkRenderer, SplatMesh } from "spark";
+import { SparkRenderer, SplatMesh, dyno } from "spark";
+
+const WEG = 24; // so viele Aufnahmeorte kennt der Nebel-Regler auf der Grafikkarte
+
+/**
+ * Trennt „Nebel“ vom Raum. Nebel ist, was keine Kamera im Bild hatte (nur beim Handy, 360 sieht alles) oder was
+ * viel weiter weg liegt als die echten Punkte. Die Größe taugt nicht: glatte Wände bestehen auch aus großen Splats.
+ * Regler 0 = ausgeblendet (sauber), 0,5 = wie trainiert, 1 = als Stil betont (länger, weicher, blasser).
+ */
+function nebelModifier(regler, mass, weg, blick, cos) {
+  const liste = (l) => l.map((p) => `vec3(${p.map((v) => v.toFixed(4)).join(",")})`).join(",");
+  return dyno.dynoBlock({ gsplat: dyno.Gsplat }, { gsplat: dyno.Gsplat }, ({ gsplat }) => new dyno.Dyno({
+    inTypes: { gsplat: dyno.Gsplat, regler: "float", mass: "float" },
+    outTypes: { gsplat: dyno.Gsplat },
+    inputs: { gsplat, regler, mass },
+    globals: () => [`const vec3 KUGEL_WEG[${WEG}] = vec3[${WEG}](${liste(weg)});`,
+      ...(blick ? [`const vec3 KUGEL_BLICK[${WEG}] = vec3[${WEG}](${liste(blick)});`] : [])],
+    statements: ({ inputs, outputs }) => dyno.unindentLines(`
+      ${outputs.gsplat} = ${inputs.gsplat};
+      float abstand = 1e9;
+      float gesehen = ${blick ? "0.0" : "1.0"};
+      for (int i = 0; i < ${WEG}; i++) {
+        vec3 hin = ${inputs.gsplat}.center - KUGEL_WEG[i];
+        float weit = max(length(hin), 1e-6);
+        abstand = min(abstand, weit);
+        ${blick ? `gesehen = max(gesehen, smoothstep(${(cos - 0.06).toFixed(4)}, ${cos.toFixed(4)}, dot(hin / weit, KUGEL_BLICK[i])));` : ""}
+      }
+      float nebel = max(1.0 - gesehen, smoothstep(1.2, 2.0, abstand / ${inputs.mass}));
+      float weniger = clamp(${inputs.regler} * 2.0, 0.0, 1.0);
+      float mehr = clamp(${inputs.regler} * 2.0 - 1.0, 0.0, 1.0);
+      vec4 farbe = ${inputs.gsplat}.rgba;
+      farbe.a *= mix(1.0, weniger, nebel) * mix(1.0, 0.8, nebel * mehr);
+      farbe.rgb = mix(farbe.rgb, vec3(dot(farbe.rgb, vec3(0.299, 0.587, 0.114))), 0.35 * nebel * mehr);
+      ${outputs.gsplat}.rgba = farbe;
+      ${outputs.gsplat}.scales = ${inputs.gsplat}.scales * (1.0 + 1.6 * nebel * mehr);
+    `),
+  }).outputs);
+}
 
 export class Viewer {
   constructor() {
@@ -26,6 +63,7 @@ export class Viewer {
     this.path = [];
     this.flight = null;
     this.onFlight = null;
+    this.nebel = dyno.dynoFloat(0.5);
     new ResizeObserver(() => this.resize()).observe(this.host);
     this.controls.addEventListener("start", () => this.stopFlight());
     this.renderer.setAnimationLoop((t) => this.frame(t));
@@ -46,7 +84,31 @@ export class Viewer {
     const up = new THREE.Vector3(...(meta.oben || [0, -1, 0])).normalize();
     this.world.quaternion.setFromUnitVectors(up, new THREE.Vector3(0, 1, 0));
     this.world.updateMatrixWorld(true);
-    this.path = (meta.kameras || []).map((k) => this.world.localToWorld(new THREE.Vector3(...k.c)));
+    const kams = meta.kameras || [];
+    this.path = kams.map((k) => this.world.localToWorld(new THREE.Vector3(...k.c)));
+    // Handy: die Kamera sah nur in eine Richtung, also zählt, wohin sie wirklich geschaut hat
+    this.dirs = meta.flach && kams.every((k) => k.v)
+      ? kams.map((k) => new THREE.Vector3(...k.v).applyQuaternion(this.world.quaternion).normalize()) : null;
+    this.lens = meta.objektiv || null; // Brennweite, Breite, Höhe in Bildpunkten
+    // Stichprobe der echten Punkte (Weltkoordinaten) für Startansicht und Maßstab
+    const flat = meta.punkte || [], n = flat.length / 6, step = Math.max(1, Math.floor(n / 3000));
+    this.sample = [];
+    for (let i = 0; i < n; i += step) this.sample.push(this.world.localToWorld(new THREE.Vector3(flat[i * 6], flat[i * 6 + 1], flat[i * 6 + 2])));
+    const near = this.sample.map((p) => Math.min(...this.path.map((q) => q.distanceTo(p)))).sort((a, b) => a - b);
+    const at = (q) => (near.length ? near[Math.floor((near.length - 1) * q)] : 1);
+    this.mass = at(0.9); // so weit reicht der gut gesehene Raum
+    this.weit = at(0.98); // für den Nebel großzügiger: auf glatten Wänden liegen kaum Punkte, sie sollen stehen bleiben
+    const wahl = kams.length ? Array.from({ length: WEG }, (_, i) => kams[Math.round(i * (kams.length - 1) / (WEG - 1))]) : null;
+    this.weg = wahl?.map((k) => k.c);
+    this.blick = this.dirs ? wahl.map((k) => k.v) : null;
+    const [f, w, h] = this.lens || [1, 1, 1];
+    this.cos = Math.cos(Math.atan(Math.hypot(w, h) / 2 / f)); // halber Blickwinkel über die Bilddiagonale
+  }
+
+  /** Regler sauber (0) – wie trainiert (0,5) – Nebel (1). Wirkt sofort, ohne neu zu laden. */
+  setNebel(v) {
+    this.nebel.value = v;
+    this.splat?.updateVersion();
   }
 
   clear(keepSplat = false) {
@@ -107,7 +169,8 @@ export class Viewer {
     const bytes = new Uint8Array(got);
     let o = 0;
     for (const c of chunks) { bytes.set(c, o); o += c.length; }
-    const mesh = new SplatMesh({ fileBytes: bytes.buffer, fileName: "splat.ply" });
+    const mesh = new SplatMesh({ fileBytes: bytes.buffer, fileName: "splat.ply",
+      objectModifier: this.weg ? nebelModifier(this.nebel, dyno.dynoFloat(this.weit), this.weg, this.blick, this.cos) : undefined });
     await mesh.initialized;
     const first = !this.splat;
     if (this.splat) { this.content.remove(this.splat); this.splat.dispose?.(); } else this.clear(false);
@@ -122,6 +185,10 @@ export class Viewer {
     const c = pts.reduce((a, p) => a.add(p), new THREE.Vector3()).divideScalar(pts.length);
     const r = Math.max(1, ...pts.map((p) => p.distanceTo(c)));
     this.stopFlight();
+    if (inside && this.dirs) {
+      this.fitPhone(r);
+      return;
+    }
     if (inside && this.path.length) {
       const far = pts.reduce((a, p) => (p.distanceTo(c) > a.distanceTo(c) ? p : a), pts[0]);
       this.camera.position.copy(far).add(far.clone().sub(c).setY(0).normalize().multiplyScalar(0.4 * r));
@@ -138,12 +205,53 @@ export class Viewer {
     this.controls.update();
   }
 
-  /** Fährt den Weg der 360-Kamera nach, Blick in Fahrtrichtung: der erste „unmögliche“ Kameraflug. */
+  /** Blickwinkel so, dass das Fenster höchstens das zeigt, was die Handykamera gesehen hat (sonst sieht man Lücken). */
+  phoneFov() {
+    if (!this.lens) return 55;
+    const [f, w, h] = this.lens;
+    const v = Math.min(h / 2 / f, w / 2 / f / this.camera.aspect);
+    return Math.min(75, Math.max(38, 2 * Math.atan(v) * 180 / Math.PI));
+  }
+
+  /** Startansicht beim Handyvideo: an dem echten Aufnahmeort stehen, der am meisten vom Raum im Bild hatte. */
+  fitPhone(r) {
+    const cos = Math.cos(28 * Math.PI / 180), d = new THREE.Vector3();
+    let best = 0, bestScore = -1, bestDepth = this.mass;
+    this.path.forEach((p, i) => {
+      const depths = [];
+      for (const q of this.sample) {
+        const len = d.subVectors(q, p).length();
+        if (len > 1e-6 && d.dot(this.dirs[i]) / len > cos) depths.push(len);
+      }
+      depths.sort((a, b) => a - b);
+      const mid = depths[depths.length >> 1] || 0;
+      // viele Punkte und etwas Abstand; schräg nach oben oder unten gehaltene Bilder zählen weniger
+      const score = depths.length * Math.min(1, mid / (0.35 * this.mass)) * (1 - Math.abs(this.dirs[i].y));
+      if (score > bestScore) { best = i; bestScore = score; bestDepth = mid || this.mass; }
+    });
+    this.camera.position.copy(this.path[best]);
+    this.controls.target.copy(this.path[best]).addScaledVector(this.dirs[best], bestDepth);
+    this.camera.fov = this.phoneFov();
+    this.camera.near = 0.01; this.camera.far = 60 * r;
+    this.camera.updateProjectionMatrix();
+    this.controls.update();
+  }
+
+  /**
+   * Fährt den Weg der Kamera nach. 360: Blick in Fahrtrichtung, der erste „unmögliche“ Kameraflug.
+   * Handy: Blick wie bei der Aufnahme, weil es sonst nichts zu sehen gibt; Weg und Blick werden beruhigt.
+   */
   playFlight() {
     if (this.path.length < 3) return false;
-    const curve = new THREE.CatmullRomCurve3(this.path, false, "centripetal");
-    const len = curve.getLength();
-    this.flight = { curve, t0: performance.now(), dur: Math.max(6000, len / 1.2 * 1000) };
+    const calm = (list, k) => list.map((_, i) => {
+      const part = list.slice(Math.max(0, i - k), i + k + 1);
+      return part.reduce((a, p) => a.add(p), new THREE.Vector3()).divideScalar(part.length);
+    });
+    const phone = !!this.dirs;
+    const curve = new THREE.CatmullRomCurve3(phone ? calm(this.path, 2) : this.path, false, "centripetal");
+    const dur = phone ? Math.min(45000, Math.max(6000, this.path.length * 300)) : Math.max(6000, curve.getLength() / 1.2 * 1000);
+    this.flight = { curve, t0: performance.now(), dur, dirs: phone ? calm(this.dirs, 3) : null };
+    if (phone) { this.camera.fov = this.phoneFov(); this.camera.updateProjectionMatrix(); }
     this.controls.enabled = false;
     this.onFlight?.(true);
     return true;
@@ -164,10 +272,17 @@ export class Viewer {
       const f = this.flight;
       const u = Math.min(1, (performance.now() - f.t0) / f.dur);
       const e = u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2; // sanft an- und auslaufen
-      const p = f.curve.getPointAt(Math.min(0.999, e));
-      const ahead = f.curve.getPointAt(Math.min(1, e + 0.02));
-      this.camera.position.copy(p);
-      this.camera.lookAt(ahead.x, p.y + (ahead.y - p.y) * 0.3, ahead.z);
+      if (f.dirs) { // nach Bildern statt nach Strecke, damit Ort und Blick zusammenpassen
+        const x = e * (f.dirs.length - 1), i = Math.min(f.dirs.length - 2, Math.floor(x));
+        const dir = f.dirs[i].clone().lerp(f.dirs[i + 1], x - i);
+        this.camera.position.copy(f.curve.getPoint(e));
+        this.camera.lookAt(dir.add(this.camera.position));
+      } else {
+        const p = f.curve.getPointAt(Math.min(0.999, e));
+        const ahead = f.curve.getPointAt(Math.min(1, e + 0.02));
+        this.camera.position.copy(p);
+        this.camera.lookAt(ahead.x, p.y + (ahead.y - p.y) * 0.3, ahead.z);
+      }
       if (u >= 1) this.stopFlight();
     } else {
       this.controls.update();

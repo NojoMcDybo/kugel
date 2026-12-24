@@ -49,6 +49,7 @@ _FLACH = {"schnell": {"bilder": 60, "size": 960, "overlap": 10},
 for _k, _v in _FLACH.items():
     PRESETS[_k]["flach"] = _v
 DEFAULT_PRESET = "ausgewogen"
+MIN_PIECE = 8  # kleinere Bruchstücke einer Aufnahme lohnen keinen eigenen Splat
 
 
 def kind_of(project: "Project") -> str:
@@ -135,7 +136,8 @@ class Project:
     @staticmethod
     def create(root: Path, video: Path, name: str | None = None) -> "Project":
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        slug = re.sub(r"[^a-z0-9]+", "-", (name or video.stem).lower()).strip("-")[:40] or "aufnahme"
+        plain = (name or video.stem).lower().translate(str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss"}))
+        slug = re.sub(r"[^a-z0-9]+", "-", plain).strip("-")[:40] or "aufnahme"
         folder = root / f"{stamp}-{slug}"
         folder.mkdir(parents=True)
         data = {"name": name or video.stem, "video": str(video), "created": time.time(), "preset": DEFAULT_PRESET,
@@ -590,6 +592,8 @@ class Runner:
         first, second = (inc_cmd, global_cmd) if preset.get("mapper") == "inkrementell" else (global_cmd, inc_cmd)
         code = self._exec(first, on_map, log=log)
         model = self._largest_model(sparse)
+        # Auch beim Handy lohnt der zweite Versuch: Nojos Zimmer zerfiel schrittweise in 23, 21, 15 und 11 Bilder,
+        # global nur in 54, 49 und 11 (und der Splat daraus ist scharf).
         if code != 0 or model is None or self._registered(model) < 0.5 * n_img:
             self._progress(project, s, 0.86, "Rekonstruktion: zweiter Versuch")
             keep = sparse.with_name("sparse_erster")
@@ -609,15 +613,21 @@ class Runner:
             raise StepError("COLMAP hat keine Kamerapositionen gefunden. Häufige Ursachen: zu schnell gelaufen, "
                             "zu wenig Struktur im Bild (weiße Wände, Schnee) oder zu wenige Bilder.")
         # Zerfallen? Größen aller Stücke merken, bevor die kleinen gelöscht werden
-        pieces = sorted((self._registered(m) for m in sparse.iterdir() if (m / "images.bin").exists()), reverse=True)
+        pieces = self._pieces(sparse, model, project.dir / "bilder" / "auswahl.json") if flat else []
+        # Die anderen Stücke außerhalb von colmap/ aufheben (Brush durchsucht den Ordner): daraus kann eine eigene Aufnahme werden
+        store = project.dir / "stuecke"
+        shutil.rmtree(store, ignore_errors=True)
+        for i, piece in enumerate(pieces):
+            folder = sparse / piece.pop("ordner")
+            if not piece["genutzt"] and piece["bilder"] >= MIN_PIECE:
+                store.mkdir(exist_ok=True)
+                folder.rename(store / str(i))
+                piece["modell"] = f"stuecke/{i}"
+        for other in list(sparse.iterdir()):
+            if other != model:
+                shutil.rmtree(other, ignore_errors=True)
         if model.name != "0":  # Brush erwartet sparse/0
-            tmp = sparse / "_0"
-            model.rename(tmp)
-            for other in sparse.iterdir():
-                if other != tmp:
-                    shutil.rmtree(other, ignore_errors=True)
-            tmp.rename(sparse / "0")
-            model = sparse / "0"
+            model = model.rename(sparse / "0")
 
         # 4e Vorschau: Punktwolke als PLY und Kameraweg als JSON
         self._progress(project, s, 0.98, "Vorschau der Punktwolke speichern")
@@ -626,21 +636,9 @@ class Runner:
         txt.mkdir()
         self._exec([colmap, "model_converter", "--input_path", str(model), "--output_path", str(txt),
                     "--output_type", "TXT"], log=log)
-        points, centers, registered, up = self._read_txt(txt)
-        (project.dir / "vorschau_punkte.json").write_text(json.dumps({"punkte": points, "kameras": centers, "oben": up}),
-                                                          encoding="utf-8")
-        out = {"registered": registered, "images": n_img, "points": len(points) // 6 if points else 0,
-               "share": round(registered / max(1, n_img), 3), "frames_on_path": len(centers)}
-        if len(pieces) > 1 and pieces[1] >= 3:
-            nums = sorted(int(re.sub(r"\D", "", c["name"].split("/")[-1]) or 0) for c in centers)
+        out = write_preview(project.dir, flat, n_img)
+        if len(pieces) > 1:
             out["stuecke"] = pieces
-            out["bereich"] = [nums[0], nums[-1]] if nums else None
-        if flat:  # geschätzte Brennweite -> Blickwinkel, zum Prüfen
-            cams = [l.split() for l in open(txt / "cameras.txt", encoding="utf-8") if l.strip() and not l.startswith("#")]
-            if cams:
-                fx, wcam = float(cams[0][4]), float(cams[0][2])
-                out["brennweite"] = round(fx, 1)
-                out["blickwinkel"] = round(math.degrees(2 * math.atan(wcam / 2 / fx)), 1)
         return out
 
     @staticmethod
@@ -660,6 +658,36 @@ class Runner:
         cam["cam_from_rig_rotation"] = [round(v, 9) for v in cam_from_rig]
         cam["cam_from_rig_translation"] = [0, 0, 0]
         return cam
+
+    @staticmethod
+    def _names(model: Path) -> list[str]:
+        """Bildnamen eines Modells aus images.bin (je Bild: 64 Bytes Lage, Name mit 0-Byte, Anzahl Punkte, 24 Bytes je Punkt)."""
+        data = (model / "images.bin").read_bytes()
+        n, o, names = int.from_bytes(data[:8], "little"), 8, []
+        for _ in range(n):
+            end = data.index(b"\0", o + 64)
+            names.append(data[o + 64:end].decode("utf-8", "replace"))
+            o = end + 9 + 24 * int.from_bytes(data[end + 1:end + 9], "little")
+        return names
+
+    @classmethod
+    def _pieces(cls, sparse: Path, used: Path, selection: Path) -> list[dict]:
+        """Alle Stücke einer zerfallenen Aufnahme (ab 3 Bildern), das genutzte zuerst, mit Bild- und Zeitbereich."""
+        times = {}
+        if selection.exists():
+            times = {e["datei"]: e["zeit"] for e in json.loads(selection.read_text(encoding="utf-8"))}
+        out = []
+        for m in sparse.iterdir():
+            if not (m / "images.bin").exists():
+                continue
+            names = sorted(n.split("/")[-1] for n in cls._names(m))
+            if len(names) < 3:
+                continue
+            nums = [int(re.sub(r"\D", "", n) or 0) for n in names]
+            t = [times[n] for n in names if n in times]
+            out.append({"ordner": m.name, "bilder": len(names), "von": nums[0], "bis": nums[-1], "genutzt": m == used,
+                        "zeit": [min(t), max(t)] if t else None})
+        return sorted(out, key=lambda e: (not e["genutzt"], -e["bilder"]))
 
     @staticmethod
     def _registered(model: Path) -> int:
@@ -708,7 +736,8 @@ class Runner:
             c = [-(R[0][j] * tx + R[1][j] * ty + R[2][j] * tz) for j in range(3)]
             for j in range(3):  # "oben" der Kamera (-y im Kamerabild) in Weltkoordinaten
                 up[j] -= R[1][j]
-            centers.append({"name": p[9], "c": [round(v, 4) for v in c]})
+            # v: Blickrichtung (z-Achse der Kamera) in Weltkoordinaten
+            centers.append({"name": p[9], "c": [round(v, 4) for v in c], "v": [round(R[2][j], 4) for j in range(3)]})
         centers.sort(key=lambda x: x["name"])
         n = math.sqrt(sum(v * v for v in up)) or 1.0
         return flat, centers, registered, [round(v / n, 5) for v in up]
@@ -796,3 +825,104 @@ def _ply_count(path: Path) -> int:
         head = fh.read(4096).decode("latin-1", "replace")
     m = re.search(r"element vertex (\d+)", head)
     return int(m.group(1)) if m else 0
+
+
+def write_preview(folder: Path, flat: bool, n_img: int) -> dict:
+    """vorschau_punkte.json für die 3D-Ansicht aus colmap/txt: Punkte, Kameras mit Blickrichtung, oben, Objektiv.
+    Gibt das Ergebnis von Schritt 4 zurück (n_img: Zahl der Bilder, die verortet werden sollten)."""
+    txt = folder / "colmap" / "txt"
+    points, centers, registered, up = Runner._read_txt(txt)
+    data = {"punkte": points, "kameras": centers, "oben": up, "flach": flat}
+    cams = [l.split() for l in open(txt / "cameras.txt", encoding="utf-8") if l.strip() and not l.startswith("#")]
+    if cams:
+        data["objektiv"] = [round(float(cams[0][4]), 1), int(cams[0][2]), int(cams[0][3])]  # Brennweite, Breite, Höhe
+    (folder / "vorschau_punkte.json").write_text(json.dumps(data), encoding="utf-8")
+    out = {"registered": registered, "images": n_img, "points": len(points) // 6, "frames_on_path": len(centers),
+           "share": round(registered / max(1, n_img), 3)}
+    if flat and cams:  # geschätzte Brennweite -> Blickwinkel, zum Prüfen
+        out["brennweite"] = data["objektiv"][0]
+        out["blickwinkel"] = round(math.degrees(2 * math.atan(data["objektiv"][1] / 2 / float(cams[0][4]))), 1)
+    return out
+
+
+def _renumber(images_bin: Path, names: dict[str, str]):
+    """Bildnamen in images.bin austauschen (gleich lange Namen, der Rest der Datei bleibt, wie er ist)."""
+    data, o = bytearray(images_bin.read_bytes()), 8
+    for _ in range(int.from_bytes(data[:8], "little")):
+        end = data.index(b"\0", o + 64)
+        new = names[data[o + 64:end].decode()].encode()
+        assert len(new) == end - o - 64
+        data[o + 64:end] = new
+        o = end + 9 + 24 * int.from_bytes(data[end + 1:end + 9], "little")
+    images_bin.write_bytes(data)
+
+
+def piece_project(parent: "Project", nr: int, root: Path, runner: Runner) -> "Project":
+    """Ein nicht genutztes Stück einer zerfallenen Aufnahme als eigene Aufnahme anlegen.
+    Bilder und Kamerapositionen sind schon berechnet und werden übernommen, es fehlt nur noch das Training.
+    (Neu gerechnet zerfiel das Stück wieder.) Der Videoausschnitt dient als Quelle, falls man später die Qualität wechselt."""
+    pieces = (parent.step("kamera").get("result") or {}).get("stuecke") or []
+    piece = pieces[nr] if 0 <= nr < len(pieces) and isinstance(pieces[nr], dict) else {}
+    model = parent.dir / piece.get("modell", "-")
+    if not piece.get("zeit") or not (model / "images.bin").exists():
+        raise ValueError("Dieses Stück ist nicht bekannt. Bitte die Kamerapositionen neu berechnen.")
+    video = Path(parent.data["video"])
+    if not video.exists():
+        raise ValueError("Das Video dieser Aufnahme ist nicht mehr da.")
+    info = parent.step("pruefen")["result"]
+    t0 = max(0.0, piece["zeit"][0] - 0.2)
+    dur = min(info["duration"], piece["zeit"][1] + 0.2) - t0
+    clip = root / "_aufnahme" / f"{time.strftime('%Y%m%d-%H%M%S')}-stueck{nr + 1}" / "stueck.mp4"
+    clip.parent.mkdir(parents=True, exist_ok=True)
+    r = subprocess.run([tools.tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{t0:.3f}", "-t", f"{dur:.3f}",
+                        "-i", str(video), "-an", "-vf", tonemap(info.get("hdr")) + "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+                        "-c:v", "libx264", "-crf", "14", "-preset", "fast", str(clip)], capture_output=True, creationflags=NO_WINDOW)
+    if r.returncode != 0 or not clip.exists():
+        shutil.rmtree(clip.parent, ignore_errors=True)
+        raise ValueError("Das Stück ließ sich nicht ausschneiden (ffmpeg).")
+
+    # Stufe, mit der die Kamerapositionen gerechnet wurden (die gewählte kann inzwischen eine andere sein)
+    done_key = parent.step("kamera").get("key")
+    preset_key = next((k for k in PRESETS if runner._key(parent, "kamera", effective(PRESETS[k], "flach")) == done_key),
+                      parent.data["preset"])
+    p = Project.create(root, clip, f"Stück {nr + 1} · {parent.data['name']}"[:80])
+    p.data["preset"] = preset_key
+    Runner(runner.rates_file)._run(p, preset_key, "pruefen")
+
+    # Bilder des Stücks fortlaufend neu nummerieren, wie nach einem normalen Lauf
+    old = sorted(n.split("/")[-1] for n in Runner._names(model))
+    new = {n: f"f{i:04d}.jpg" for i, n in enumerate(old, 1)}
+    colmap = p.dir / "colmap"
+    for sub in ("bilder", "vorschau", "colmap/images/v0"):
+        (p.dir / sub).mkdir(parents=True)
+        for a, b in new.items():
+            shutil.copy2(parent.dir / sub / a, p.dir / sub / b)
+    shutil.copytree(model, colmap / "sparse" / "0")
+    _renumber(colmap / "sparse" / "0" / "images.bin", {f"v0/{a}": f"v0/{b}" for a, b in new.items()})
+    (colmap / "txt").mkdir()
+    subprocess.run([tools.tool("colmap"), "model_converter", "--input_path", str(colmap / "sparse" / "0"), "--output_path",
+                    str(colmap / "txt"), "--output_type", "TXT"], capture_output=True, creationflags=NO_WINDOW)
+
+    frames = [{**e, "datei": new[e["datei"]], "zeit": round(e["zeit"] - t0, 3)}
+              for e in parent.step("bilder")["result"]["frames"] if e["datei"] in new]
+    (p.dir / "bilder" / "auswahl.json").write_text(json.dumps(frames, indent=1), encoding="utf-8")
+    results = {"bilder": {**parent.step("bilder")["result"], "count": len(old), "frames": frames},
+               "ansichten": {**parent.step("ansichten")["result"], "count": len(old)},
+               "kamera": write_preview(p.dir, True, len(old))}
+    preset = effective(PRESETS[preset_key], "flach")
+    for s, result in results.items():
+        p.update(s, status="done", progress=1.0, detail="", result=result, key=runner._key(p, s, preset), seconds=0,
+                 finished=time.time(), eta=0)
+    p.save()
+    return p
+
+
+def upgrade_preview(project: "Project") -> bool:
+    """Aufnahmen aus älteren Ständen: Blickrichtung nachtragen, ohne neu zu rechnen."""
+    f = project.dir / "vorschau_punkte.json"
+    if not f.exists() or not (project.dir / "colmap" / "txt" / "images.txt").exists():
+        return False
+    if '"objektiv"' in f.read_text(encoding="utf-8")[-200:]:
+        return False
+    write_preview(project.dir, kind_of(project) == "flach", 0)
+    return True

@@ -40,11 +40,15 @@ Ein eigenes Fenster öffnet sich (Edge im App-Modus). Schließt du das Fenster, 
    - **Video**: prüft das Format.
    - **Bilder**: nimmt aus jedem Zeitabschnitt das schärfste Bild.
    - **Ansichten**: zerlegt jedes 360°-Bild in sechs normale Kamerabilder.
-   - **Kamerapositionen**: COLMAP berechnet, wo die Kamera stand.
+   - **Kamerapositionen**: COLMAP berechnet, wo die Kamera stand. Ist die Aufnahme in Stücke zerfallen, stehen sie hier mit
+     ihrer Zeit im Video. „Eigene Aufnahme“ macht aus einem Stück eine neue Aufnahme, bei der nur noch das Training fehlt.
    - **Splat**: Brush trainiert auf der Grafikkarte. Die Zwischenstände erscheinen live.
 4. **Ansehen**:
    - Maus ziehen dreht die Ansicht, mit der rechten Maustaste ziehen verschiebt sie, das Mausrad zoomt.
-   - **Kamerafahrt** fliegt den Weg nach, den die 360-Kamera gelaufen ist.
+   - **Kamerafahrt** fliegt den Weg der Kamera nach. Beim Handyvideo schaut sie dabei dorthin, wohin das Handy geschaut hat.
+   - **Startansicht** stellt dich beim Handyvideo an den echten Aufnahmeort, an dem am meisten vom Raum im Bild war.
+   - **Sauber ↔ Nebel**: links verschwinden die Schlieren um den Raum, in der Mitte ist alles wie trainiert, rechts werden
+     sie als Stil betont. Am besten zu sehen, wenn du aus dem Raum herauszoomst.
    - Die fertige Datei liegt unter `aufnahmen\<Projekt>\splat\ergebnis.ply` und lässt sich in anderen Splat-Programmen öffnen.
 
 Wechselst du später die Qualität, rechnet Kugel nur die Schritte neu, die sich dadurch ändern.
@@ -136,8 +140,10 @@ Python 3.14 mit numpy wird nur für den Beispielraum gebraucht (`demo_scene.py`)
 
 ## Grenzen dieses Prototyps
 
-- Bisher nur mit dem künstlichen Beispielraum getestet, auch die Live-Aufnahme nur mit einem nachgespielten iPhone.
-  Echte Aufnahmen (ONE RS, iPhone in Safari, Notch-Kamera) stehen noch aus.
+- Getestet mit dem künstlichen Beispielraum und einer echten Handyaufnahme eines Zimmers. Aufnahmen mit der ONE RS und
+  die Handyseite in Safari auf einem echten iPhone stehen noch aus.
+- Handyvideos zerfallen an glatten Wänden und bei schnellen Schwenks in Stücke. Verbinden lassen sie sich nachträglich nicht,
+  weil an der Bruchstelle nichts zum Wiedererkennen im Bild ist. Auch mehr Bilder und feinere Merkmale halfen dort nicht.
 - Statische Szenen, also Phase 1. Bewegte Personen verschmieren. Masken und 4D kommen später.
 - Die Kamerapositionen brauchen auf dem Prozessor einige Minuten. Mit dem Mac mini oder einer NVIDIA-Karte ginge das schneller.
 

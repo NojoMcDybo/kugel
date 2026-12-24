@@ -53,6 +53,7 @@ def load_projects():
         if d.is_dir() and not d.name.startswith("_") and (d / "projekt.json").exists():
             try:
                 projects[d.name] = pl.Project(d)
+                pl.upgrade_preview(projects[d.name])
             except (ValueError, KeyError):
                 pass
 
@@ -339,6 +340,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not runner.start(p, preset, body.get("bis", "training")):
                     return self._json({"fehler": "Es läuft schon eine Berechnung."}, 409)
                 return self._json({"ok": True})
+            if parts[1] == "stueck":
+                try:
+                    piece = pl.piece_project(p, int(body.get("nr", -1)), DATA, runner)
+                    projects[piece.id] = piece
+                    return self._json({"id": piece.id})
+                except (ValueError, TypeError) as e:
+                    return self._json({"fehler": str(e)}, 409)
             if parts[1] == "stufe":
                 if body.get("stufe") in pl.PRESETS and not (runner.current is p):
                     p.data["preset"] = body["stufe"]

@@ -1,6 +1,8 @@
 # Stil-Idee „Nebel“
 
-Gefunden am 19.12.2026 beim Handyvideo des Beispielraums. Nojo gefällt der Look sehr, er soll später gezielt wieder einsetzbar sein.
+Gefunden am 19.12.2026 beim Handyvideo des Beispielraums. Nojo gefällt der Look sehr, er soll gezielt einsetzbar sein.
+
+**Seit dem 24.12.2026 eingebaut:** Regler „Sauber ↔ Nebel“ in der 3D-Ansicht, Technik in [ARCHITEKTUR.md](../ARCHITEKTUR.md).
 
 | Nah | Fern |
 |---|---|
@@ -17,7 +19,7 @@ Der Raum sitzt scharf und farbig in der Mitte. Drumherum ziehen lange, weiche Sc
 - Von außen betrachtet werden sie zu diesen Schlieren, die sich strahlenförmig vom Kameraweg wegziehen.
 - Beim 360-Video gibt es das kaum, weil die Kamera alles rundum sieht.
 
-## Wie man es später gezielt bringen könnte
+## Ideen dazu (Regler ist umgesetzt, der Rest offen)
 
 - **Als Darstellungsart im Viewer:** Schalter „Nebel“ neben der normalen Ansicht. Splats nach Größe und Abstand vom Kameraweg trennen: kleine, nahe Splats normal zeigen, große, ferne mit weniger Deckkraft und etwas Farbentzug.
 - **Umgekehrt als Aufräumen:** dieselbe Trennung nutzen, um die Schlieren für eine „saubere“ Ansicht auszublenden. Ein Regler könnte zwischen sauber und Nebel blenden.
