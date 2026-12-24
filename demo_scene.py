@@ -7,6 +7,10 @@ und als Beispiel in der App, solange keine eigene Aufnahme da ist.
     .venv\\Scripts\\python demo_scene.py [ziel.mp4] [--sekunden 15] [--fps 12] [--breite 2048]
     .venv\\Scripts\\python demo_scene.py beispiel/handyvideo.mp4 --flach --sekunden 18 --fps 15 --breite 1280
 
+    .venv\\Scripts\\python demo_scene.py beispiel/VID_20260101_120000_00_001.insv --insv --breite 1920
+
+Mit --insv entstehen zwei Dateien wie von der Insta360 (je Linse ein Fischaugenbild, Vermessung am Dateiende). Die
+Linsen sitzen wie in echt ein Stück auseinander; --breite ist die Breite beider Bilder zusammen.
 Mit --flach entsteht stattdessen ein normales Handyvideo (16:9, 65° Blickwinkel), das beim Gehen hin und her schwenkt.
 
 Schreibt das Video und daneben <name>.wahrheit.json mit der Kameraposition je Bild.
@@ -15,12 +19,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import struct
 import subprocess
 import sys
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
 
+import insv
 from tools import tool
 
 # Raum (Meter): x links/rechts, y oben, z vorne/hinten
@@ -115,9 +123,47 @@ def rays_pinhole(yaw, pitch, width):
     return d / np.linalg.norm(d, axis=1, keepdims=True), h
 
 
-def render(eye, yaw, width, flat=False, pitch=0.0):
-    """Ein Bild (H x W x 3) vom Augpunkt eye: equirektangulär (360°) oder als Handybild (flat)."""
-    d, h = rays_pinhole(yaw, pitch, width) if flat else rays_equirect(yaw, width)
+# Erfundene, aber plausible Linsenvermessung (Fassung 3) für die künstliche Rohdatei: leicht verschobene Mitten,
+# Verzerrung, die hintere Linse etwas schief und 30 mm hinter der vorderen
+OFFSET = ("2_2.0_2590_2590_1446.0_1437.5_0_0_90_0_0_0_-0.04_0.01_0_0_0_5760_2880_19"
+          "_2.0_2604_2604_4313.0_1444.0_0.4_-0.3_90.5_0_0_-0.03_-0.04_0.01_0_0_0_5760_2880_19_196608")
+
+
+def rays_fisheye(lens, yaw, width):
+    """Strahlen einer Fischaugenlinse (width x width) in Weltrichtung, dazu die Maske des runden Bildes."""
+    table = np.linspace(0, lens.limit, 4000)
+    axis = np.stack([np.sin(table), np.zeros_like(table), np.cos(table)], axis=-1) @ lens.rot.T
+    u0, v0, _ = lens.project(lens.rot[:, 2][None, :], width)
+    u, v, _ = lens.project(axis, width)
+    radius = np.hypot(u - u0, v - v0)
+    x, y = np.meshgrid(np.arange(width) + 0.5 - u0[0], np.arange(width) + 0.5 - v0[0])
+    r = np.hypot(x, y)
+    theta = np.interp(r, radius, table)
+    s = np.sin(theta) / np.maximum(r, 1e-9)
+    d = np.stack([x * s, y * s, np.cos(theta)], axis=-1).reshape(-1, 3) @ lens.rot.T  # im Rig: y nach unten
+    return rig_to_world(d, yaw), (r <= radius[-1]).reshape(width, width)
+
+
+def rig_to_world(d, yaw):
+    cy, sy = np.cos(yaw), np.sin(yaw)
+    x, y, z = d[..., 0], -d[..., 1], d[..., 2]
+    return np.stack([x * cy + z * sy, y, -x * sy + z * cy], axis=-1)
+
+
+def trailer(offset: str) -> bytes:
+    """Anhang wie am Ende einer .insv-Datei, mit Kameraname und Linsenvermessung."""
+    def text(tag, value):
+        n, raw = len(value), value.encode()
+        head = bytes([(tag << 3 | 2) & 0x7F | (0x80 if tag > 15 else 0)]) + (bytes([tag >> 4]) if tag > 15 else b"")
+        return head + (bytes([n]) if n < 128 else bytes([n & 0x7F | 0x80, n >> 7])) + raw
+    meta = text(2, "Beispielkamera") + text(54, offset)
+    body = meta + struct.pack("<BBI", 1, 1, len(meta))
+    return body + bytes(32) + struct.pack("<II", len(body) + insv.FOOTER, 3) + insv.MAGIC
+
+
+def render(eye, yaw, width, flat=False, pitch=0.0, rays=None):
+    """Ein Bild (H x W x 3) vom Augpunkt eye: equirektangulär (360°), als Handybild (flat) oder mit eigenen Strahlen."""
+    d, h = rays if rays else rays_pinhole(yaw, pitch, width) if flat else rays_equirect(yaw, width)
     o = np.broadcast_to(eye, d.shape)
     # Raum von innen: Austritt aus dem Raumquader
     _, _, t_best, ax = _slab(o, d, *ROOM)
@@ -157,6 +203,43 @@ def path(t):
     return np.array([x, 1.6 + 0.04 * np.sin(6 * a), z]), float(np.arctan2(dx, dz))
 
 
+def _fisheye_frame(job):
+    i, t, width = job
+    lens = insv.parse_offset(OFFSET)[i]
+    eye, yaw = path(t)
+    d, mask = rays_fisheye(lens, yaw, width)
+    img = render(eye + rig_to_world(lens.pos, yaw), yaw, width, rays=(d, width))
+    return (img * mask[..., None]).astype(np.uint8).tobytes()
+
+
+def insv_files(out: Path, n: int, fps: int, width: int) -> int:
+    """Beide Linsendateien schreiben, dazu die wahre Kamerafahrt (Ort der vorderen Linse)."""
+    code = 0
+    pool = ProcessPoolExecutor(max(1, (os.cpu_count() or 2) // 2))
+    for i in range(2):
+        target = out if i == 0 else insv.second_file(out)
+        if target is None:
+            raise SystemExit("Der Name muss wie bei der Kamera aussehen, zum Beispiel VID_20260101_120000_00_001.insv")
+        enc = subprocess.Popen(
+            [tool("ffmpeg"), "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{width}",
+             "-r", str(fps), "-i", "-", "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", "-f", "mp4", str(target)],
+            stdin=subprocess.PIPE)
+        for k, img in enumerate(pool.map(_fisheye_frame, [(i, k / n, width) for k in range(n)])):
+            enc.stdin.write(img)
+            print(f"\rLinse {i + 1}, Bild {k + 1}/{n}", end="", flush=True)
+        enc.stdin.close()
+        code |= enc.wait()
+        with open(target, "ab") as fh:
+            fh.write(trailer(OFFSET))
+        print()
+    pool.shutdown()
+    truth = [{"bild": k, "zeit": k / fps, "position": path(k / n)[0].round(4).tolist(), "blickrichtung": round(path(k / n)[1], 5)}
+             for k in range(n)]
+    out.with_suffix(".wahrheit.json").write_text(json.dumps({"fps": fps, "flach": False, "brennweite": None, "bilder": truth},
+                                                            indent=1), encoding="utf-8")
+    return 1 if code else 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("ziel", nargs="?", default="beispiel/beispielraum.mp4")
@@ -164,10 +247,13 @@ def main(argv=None):
     ap.add_argument("--fps", type=int, default=12)
     ap.add_argument("--breite", type=int, default=2048)
     ap.add_argument("--flach", action="store_true", help="normales Handyvideo statt 360°")
+    ap.add_argument("--insv", action="store_true", help="Rohdatei wie von der Insta360, zwei Linsen in zwei Dateien")
     a = ap.parse_args(argv)
     out = Path(a.ziel)
     out.parent.mkdir(parents=True, exist_ok=True)
     n = int(a.sekunden * a.fps)
+    if a.insv:
+        return insv_files(out, n, a.fps, a.breite // 2)
     h = a.breite * 9 // 16 if a.flach else a.breite // 2
     enc = subprocess.Popen(
         [tool("ffmpeg"), "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",

@@ -1,7 +1,7 @@
 # Architektur von Kugel
 
 Kugel ist ein kleiner Server auf dem eigenen PC (`127.0.0.1`), der eine Webseite in einem eigenen Fenster anzeigt.
-Eingang ist ein Video: 360° (2:1) oder normal (Handy). Es kommt als Datei oder entsteht live aus Bildern vom iPhone.
+Eingang ist ein Video: 360° (Rohdatei der Insta360 oder fertiges 2:1-Video) oder normal (Handy). Es kommt als Datei oder entsteht live aus Bildern vom iPhone.
 Die eigentliche Rechenarbeit machen drei bewährte Programme: **ffmpeg** für das Video, **COLMAP** für die Kamerapositionen und **Brush** für das Training.
 Kugel verbindet sie, merkt sich jedes Zwischenergebnis und zeigt es an.
 
@@ -26,13 +26,33 @@ flowchart LR
 
 | Teil | Aufgabe | Warum so |
 |---|---|---|
-| `kugel_app.py` | Server, Fenster (Edge im App-Modus), Dateiauswahl, Projekte hinzufügen, entfernen und umbenennen | Keine Installation nötig, nur Python-Standardbibliothek |
+| `kugel_app.py` | Server, Fenster (Edge im App-Modus), Dateiauswahl, Projekte hinzufügen, entfernen und umbenennen | Keine Installation nötig, nur Python-Standardbibliothek und numpy |
 | `pipeline.py`, `Project` | Ein Ordner je Aufnahme. `projekt.json` hält den Stand jedes Schritts | Bricht die App ab, bleibt alles Fertige erhalten |
 | `pipeline.py`, `Runner` | Arbeitet die Schritte ab, liest den Fortschritt aus den Programmen und schätzt die Restzeit | Es läuft immer nur eine Berechnung, damit sich COLMAP und Brush nicht gegenseitig bremsen |
 | Schlüssel je Schritt | Jeder Schritt merkt sich die Einstellungen, von denen er abhängt | Bei einer neuen Qualitätsstufe rechnet Kugel nur neu, was sich wirklich ändert |
 | `_leistung.json` | Gemessene Geschwindigkeit je Schritt (gleitender Mittelwert) | Die Zeitschätzung passt sich dem PC an |
+| `insv.py` | Rohdateien der Insta360: Anhang mit der Linsenvermessung lesen, beide Dateien finden, Karten für ffmpeg `remap` rechnen | Kein Insta360 Studio nötig, keine Naht im Bild |
 | `web/app.js` | Liste, Schrittleiste, Qualitätswahl, Ansicht je Schritt | Zeichnet nur, was sich geändert hat |
 | `web/viewer.js` | 3D-Ansicht: Punktwolke (three.js) und Splat (Spark), Startansicht, Kamerafahrt, Regler „Sauber ↔ Nebel“ | Spark läuft mit WebGL2 auch auf AMD-Karten |
+
+## Rohdateien der Insta360 (.insv)
+
+Die ONE R / ONE RS schreibt je Linse eine Datei (`_00_` vorne, `_10_` hinten) mit einem runden Fischaugenbild. Insta360 Studio
+setzt beide zu einem 360°-Bild zusammen. Weil die Linsen ein paar Zentimeter auseinander sitzen, entstehen an der Naht doppelte
+Kanten, und die stören Kamerapositionen und Splat. Kugel lässt diesen Schritt weg:
+
+- **Vermessung:** Am Dateiende steht, wie jede Linse im Werk vermessen wurde (Mitte, Brennweite, Verzerrung, Drehung, Ort).
+  `insv.py` liest daraus nur Kameraname und Vermessung; Seriennummer und Ortsdaten bleiben unbeachtet.
+- **Ansichten:** Jede Ansicht kommt aus genau einer Linse, höchstens 50° neben deren Mitte. So liegt keine auf der Naht.
+  Gründlich nimmt je Linse eine Ansicht nach oben und unten dazu.
+- **Rig:** COLMAP bekommt für die Ansichten der hinteren Linse deren wahren Ort mit.
+- **Von der Kamera:** Liegt das Video auf einem Laufwerk mit `DCIM`-Ordner, kopiert Schritt 1 es zuerst nach `quelle\` im
+  Projektordner. Der Webcam-Modus der Kamera hilft nicht: Er liefert nur zwei schmale Streifen ohne Decke und Boden.
+
+`demo_scene.py --insv` erzeugt eine künstliche Aufnahme dieser Art samt Anhang und wahrer Kamerafahrt.
+Damit gemessen: 216 von 216 Ansichten verortet, 6,6 cm mittlerer Fehler auf 12,3 m Weg, so genau wie beim fertigen 360°-Video.
+**Noch nicht mit einer echten Datei der ONE RS geprüft.** Unsicher ist vor allem, ob die Drehung der Linsen in der Vermessung
+so gemeint ist, wie `insv.py` sie liest. Erkennungszeichen wäre ein schiefes Übersichtsbild oder ein Bruch zwischen vorne und hinten.
 
 ## Handyvideos und Live-Aufnahme
 

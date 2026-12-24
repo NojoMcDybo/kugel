@@ -28,7 +28,9 @@ Ein eigenes Fenster öffnet sich (Edge im App-Modus). Schließt du das Fenster, 
 ## So benutzt du es
 
 1. **Video hinzufügen**: Kugel erkennt selbst, ob es ein 360°-Video (2:1) oder ein normales Video ist.
-   - 360°: vorher in Insta360 Studio als MP4 exportieren. Kugel nimmt kein `.insv`, nur das fertige 2:1-Video.
+   - 360°: die Rohdatei der Kamera (`VID_…_00_….insv`) direkt nehmen; die zweite Linse (`_10_`) findet Kugel selbst.
+     Dafür die Insta360 auf Speicher stellen (Einstellungen → Allgemein → USB-Modus → U-Disk). Kugel kopiert die
+     Aufnahme auf den PC. Ein fertiges 2:1-Video aus Insta360 Studio (MP4) geht auch.
    - Handy: beliebiges Video, quer oder hochkant. iPhone-HDR wird automatisch auf normale Farben umgerechnet.
    - Vom iPhone über die Notch geschickte Videos (Teilen › Notch oder LocalSend) erscheinen links unter
      „Vom iPhone über die Notch“ und lassen sich mit einem Klick übernehmen.
@@ -117,7 +119,7 @@ Kugel sucht die Programme in `D:\Dev\_tools`. Abweichende Pfade setzt du mit den
 | Spark (Anzeige) | 2.4.0 | `web\vendor\spark` | MIT |
 | three.js | 0.187.0 | `web\vendor\three` | MIT |
 
-Python 3.14 mit numpy wird nur für den Beispielraum gebraucht (`demo_scene.py`). Die App selbst nutzt nur die Standardbibliothek.
+Python 3.14 mit numpy. Kugel braucht numpy für die Rohdateien der Insta360 (`insv.py`) und den Beispielraum (`demo_scene.py`), sonst nur die Standardbibliothek.
 
 ## Dateien
 

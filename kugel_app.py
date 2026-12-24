@@ -23,6 +23,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 import capture
+import insv
 import notch
 import pipeline as pl
 import tools
@@ -95,12 +96,27 @@ def presets_public() -> dict:
                 "steps": v["steps"], "flach": v["flach"]} for k, v in pl.PRESETS.items()}
 
 
+def camera_folder(drives=None) -> Path | None:
+    """Der Aufnahmeordner einer angesteckten Kamera (DCIM\\Camera01 bei der Insta360, sonst DCIM)."""
+    for d in drives or [Path(f"{c}:/") for c in "DEFGHIJKLMNOPQRSTUVWXYZ"]:
+        try:
+            dcim = d / "DCIM"
+            if dcim.is_dir():
+                return dcim / "Camera01" if (dcim / "Camera01").is_dir() else dcim
+        except OSError:  # Laufwerk ohne Karte
+            continue
+    return None
+
+
 def pick_video() -> str | None:
-    """Windows-Dateiauswahl (PowerShell, STA)."""
+    """Windows-Dateiauswahl (PowerShell, STA). Hängt eine Kamera als Laufwerk am PC, beginnt sie dort."""
+    card = camera_folder()
+    start = f"$d.InitialDirectory = '{card}';" if card else ""
     script = ("Add-Type -AssemblyName System.Windows.Forms;"
               "$d = New-Object System.Windows.Forms.OpenFileDialog;"
               "$d.Title = 'Video auswählen (360° oder Handy)';"
               "$d.Filter = 'Videos (*.mp4;*.mov;*.m4v;*.insv)|*.mp4;*.mov;*.m4v;*.insv|Alle Dateien (*.*)|*.*';"
+              + start +
               "if ($d.ShowDialog() -eq 'OK') { [Console]::OutputEncoding = [Text.Encoding]::UTF8; $d.FileName }")
     r = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", script], capture_output=True,
                        creationflags=NO_WINDOW)
@@ -150,7 +166,7 @@ def notch_state() -> dict | None:
 
 
 def add_project(video: Path, name: str | None = None) -> pl.Project:
-    p = pl.Project.create(DATA, video, name)
+    p = pl.Project.create(DATA, video, name or insv.title(video))
     projects[p.id] = p
     # Video sofort prüfen (schnell, braucht keine Grafikkarte), damit Titelbild und Eckdaten erscheinen
     pl.Runner(DATA / "_leistung.json").start(p, p.data["preset"], "pruefen")

@@ -11,7 +11,7 @@ const ABOUT_FLAT = {
   kamera: "COLMAP sucht markante Punkte, ordnet sie über die Bilder zu und berechnet daraus, wo das Handy bei jedem Bild war. Den Blickwinkel des Objektivs schätzt es dabei mit.",
 };
 const ABOUT = {
-  pruefen: "Liest das Video und erkennt, ob es ein 360-Video (2:1) oder ein normales Video ist. Dauert nur einen Moment.",
+  pruefen: "Liest das Video und erkennt, ob es eine 360-Aufnahme oder ein normales Video ist. Liegt es noch auf der Kamera, wird es zuerst auf den PC kopiert.",
   bilder: "Misst die Schärfe vieler Einzelbilder und behält aus jedem Zeitabschnitt das schärfste. Unscharfe Bilder würden den Splat verwischen.",
   ansichten: "Zerlegt jedes 360-Bild in normale Kamerabilder mit 90° Blickwinkel, ringsum wie ein Fächer. Damit kann COLMAP rechnen.",
   kamera: "COLMAP sucht markante Punkte, ordnet sie über die Bilder zu und berechnet daraus, wo die Kamera bei jedem Bild stand. Die Ansichten eines 360-Bildes sind dabei fest miteinander verbunden.",
@@ -231,13 +231,13 @@ function renderView(p) {
   }
   const r = s.result || {};
   if (k === "pruefen") {
-    view.innerHTML = `<div class="v-head"><h2>Video</h2><span class="sub">${esc(p.video)}</span></div>
+    view.innerHTML = `<div class="v-head"><h2>Video</h2><span class="sub path" title="${esc(p.video)}">${esc(p.video.split(/[\\/]/).pop())}</span></div>
       <div class="pano${r.kind === "flach" ? " flat" : ""}" style="background-image:url('${fileUrl("titelbild.jpg", s.finished)}')"></div>
       <div class="tiles">
         <div class="tile"><div class="k">Auflösung</div><div class="v">${r.width} × ${r.height}</div></div>
         <div class="tile"><div class="k">Bildrate</div><div class="v">${nf.format(r.fps)}<small>Bilder/s</small></div></div>
         <div class="tile"><div class="k">Dauer</div><div class="v">${nf.format(r.duration)}<small>s</small></div></div>
-        <div class="tile"><div class="k">Art</div><div class="v">${r.kind === "flach" ? `Handy<small>${r.width > r.height ? "quer" : "hochkant"}</small>` : `360°<small>2 : 1</small>`}</div></div>
+        <div class="tile"><div class="k">Art</div><div class="v">${r.kind === "flach" ? `Handy<small>${r.width > r.height ? "quer" : "hochkant"}</small>` : r.kind === "insv" ? `360°<small>zwei Linsen</small>` : `360°<small>2 : 1</small>`}</div></div>
       </div>`;
   } else if (k === "bilder") {
     const fr = r.frames || [];
@@ -258,7 +258,7 @@ function renderView(p) {
       <div class="views-grid" id="views" style="grid-template-columns:repeat(${Math.min(r.per_frame, 6)},1fr)"></div>`;
     const draw = (i) => {
       const f = `f${String(i).padStart(4, "0")}.jpg`;
-      $("#views").innerHTML = r.views.map((v, j) => `<figure><img src="${fileUrl(`colmap/images/v${j}/${f}`, s.finished)}" alt=""><figcaption>${v.pitch ? "oben" : `${v.yaw}°`}</figcaption></figure>`).join("");
+      $("#views").innerHTML = r.views.map((v, j) => `<figure><img src="${fileUrl(`colmap/images/v${j}/${f}`, s.finished)}" alt=""><figcaption>${v.pitch ? (v.pitch > 0 ? "oben" : "unten") + (v.linse === 1 ? " hinten" : "") : `${v.yaw}°`}</figcaption></figure>`).join("");
       $("#scrub-v").textContent = `${i} / ${n}`;
     };
     draw(1);
@@ -395,7 +395,7 @@ function renderEmpty() {
     <h1>Vom Video zum begehbaren Raum</h1>
     <p>Lauf langsam durch einen Raum, mit der 360-Kamera oder dem Handy. Kugel macht daraus einen Gaussian Splat, durch den du dich frei bewegen kannst.</p>
     <div class="row"><button class="n-btn primary" id="add2">Video hinzufügen</button><button class="n-btn" id="capture2">Vom Handy aufnehmen</button></div>
-    <ol><li>360-Video aus Insta360 Studio (MP4), ein Handyvideo oder live vom iPhone</li><li>Qualität wählen</li><li>„Splat bauen“: Bilder, Ansichten, Kamerapositionen, Training</li></ol></div>`;
+    <ol><li>360-Aufnahme direkt von der Insta360 (.insv), ein Handyvideo oder live vom iPhone</li><li>Qualität wählen</li><li>„Splat bauen“: Bilder, Ansichten, Kamerapositionen, Training</li></ol></div>`;
   $("#add2").onclick = addVideo;
   $("#capture2").onclick = openCapture;
 }

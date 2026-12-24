@@ -9,6 +9,9 @@ import unittest
 import urllib.request
 from pathlib import Path
 
+import numpy as np
+
+import insv
 import pipeline as pl
 
 
@@ -196,6 +199,104 @@ class PiecesTest(unittest.TestCase):
         self.assertEqual(d["kameras"][0]["v"], [0, 0, 1])
         self.assertEqual([abs(v) for v in d["kameras"][0]["c"]], [0, 0, 2])
         self.assertEqual((d["oben"], d["objektiv"], d["flach"]), ([0, -1, 0], [900.0, 1280, 720], True))
+
+
+class InsvTest(unittest.TestCase):
+    """Rohdateien der Insta360: Anhang lesen, Linsen verstehen, beide Dateien finden, von der Karte kopieren."""
+
+    def setUp(self):
+        import demo_scene
+        self.offset, self.trailer = demo_scene.OFFSET, demo_scene.trailer
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+
+    def write(self, name, data=b"video"):
+        f = self.root / name
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(data + self.trailer(self.offset))
+        return f
+
+    def test_reads_camera_and_calibration(self):
+        meta = insv.read_meta(self.write("VID_20260101_120000_00_001.insv"))
+        self.assertEqual(meta, {"kamera": "Beispielkamera", "offset_v3": self.offset})
+
+    def test_index_table(self):
+        # neuere Kameras: Verzeichnis am Ende, die Einträge selbst haben keine Beschreibung
+        meta = bytes([2 << 3 | 2, 3]) + b"Neu"
+        table = struct.pack("<BBII", 1, 1, len(meta), 4)
+        body = b"xxxx" + meta + table + struct.pack("<BBI", 0, 0, len(table))
+        f = self.root / "a.insv"
+        f.write_bytes(b"video" + body + bytes(32) + struct.pack("<II", len(body) + insv.FOOTER, 3) + insv.MAGIC)
+        self.assertEqual(insv.read_meta(f)["kamera"], "Neu")
+
+    def test_damaged_files_give_clear_errors(self):
+        good = self.write("VID_20260101_120000_00_001.insv").read_bytes()
+        for data in (b"", b"x" * 500, good[:-10], good[:-40] + b"\xff" * 4 + good[-36:]):
+            f = self.root / "kaputt.insv"
+            f.write_bytes(data)
+            with self.assertRaises(insv.InsvError):
+                insv.read_meta(f)
+        for text in ("", "2_1_2", "abc", "3_" + "_".join(["1"] * 40)):
+            with self.assertRaises(insv.InsvError):
+                insv.parse_offset(text)
+
+    def test_lenses_look_opposite_ways(self):
+        old = "2_1477.1_1447.4_1441.2_0.0_0.0_90.0_1482.5_4326.3_1444.5_-0.3_0.2_90.1_5760_2880_1042"  # Fassung 1
+        for text in (old, self.offset):
+            front, back = insv.parse_offset(text)
+            self.assertAlmostEqual(front.rot[2, 2], 1, places=6)
+            self.assertLess(back.rot[2, 2], -0.999)
+            self.assertGreater(back.rot[1, 1], 0.999)   # beide stehen aufrecht
+            for lens in (front, back):                  # die Blickrichtung trifft die Bildmitte, halbe Größe = halbe Werte
+                u, v, seen = lens.project(lens.rot[:, 2], 1440)
+                self.assertAlmostEqual(float(u), lens.centre[0] / 2, delta=0.5)
+                self.assertAlmostEqual(float(v), lens.centre[1] / 2, delta=0.5)
+                self.assertTrue(seen)
+                self.assertFalse(lens.project(-lens.rot[:, 2], 1440)[2])
+
+    def test_views_stay_inside_one_lens(self):
+        lenses = insv.parse_offset(self.offset)
+        for key, preset in pl.PRESETS.items():
+            for yaw, pitch in pl.effective(preset, "insv")["views"]:
+                which = insv.lens_for(lenses, insv.view_rotation(yaw, pitch)[:, 2])
+                self.assertEqual(which, 0 if min(yaw, 360 - yaw) < 90 else 1)
+                xm, ym, seen = insv.view_map(lenses, which, yaw, pitch, 64, 2880, 2880)
+                self.assertGreater(seen, 0.985, (key, yaw, pitch))
+                inside = xm != 65535
+                self.assertTrue(((xm[inside] // 2880) == which).all())
+
+    def test_view_directions_match_rig(self):
+        """Bild und COLMAP-Rig müssen dieselbe Drehung und denselben Ort der Linse meinen."""
+        for yaw, pitch in ((50, 0), (180, 50), (310, 0)):
+            cam = pl.Runner._rig_cam(1, {"yaw": yaw, "pitch": pitch, "ort": [0.01, 0.002, -0.03]})
+            R = np.array(pl._qrot(*cam["cam_from_rig_rotation"]))
+            np.testing.assert_allclose(R.T, insv.view_rotation(yaw, pitch), atol=1e-7)
+            np.testing.assert_allclose(-R.T @ cam["cam_from_rig_translation"], [0.01, 0.002, -0.03], atol=1e-7)
+
+    def test_pair_of_files(self):
+        a, b = self.write("VID_20260101_120000_00_001.insv"), self.write("VID_20260101_120000_10_001.insv")
+        self.assertEqual((insv.first_file(b), insv.first_file(a), insv.second_file(a)), (a, a, b))
+        self.assertIsNone(insv.second_file(self.root / "umbenannt.insv"))
+        self.assertEqual(insv.title(Path("VID_20261225_140509_00_012.insv")), "360° 25.12. 14:05")
+        self.assertIsNone(insv.title(Path("ferien.mp4")))
+
+    def test_copy_from_card(self):
+        self.assertTrue(pl.on_card(Path("E:/DCIM/Camera01/VID_20260101_120000_00_001.insv")))
+        self.assertFalse(pl.on_card(Path("D:/Videos/DCIM/a.mp4")))
+        a, b = self.write("karte/VID_20260101_120000_00_001.insv"), self.write("karte/VID_20260101_120000_10_001.insv", b"hinten")
+        p = pl.Project.create(self.root / "ziel", a)
+        copy = pl.Runner(self.root / "_l.json")._holen(p, b, "pruefen")  # auch wenn die hintere gewählt wurde
+        self.assertEqual(copy.read_bytes(), a.read_bytes())
+        self.assertEqual(insv.second_file(copy).read_bytes(), b.read_bytes())
+        self.assertEqual(p.data["video"], str(copy))
+        self.assertEqual(len(list(copy.parent.iterdir())), 2)
+
+    def test_file_dialog_starts_on_the_camera(self):
+        import kugel_app as app
+        self.assertIsNone(app.camera_folder([self.root]))
+        (self.root / "DCIM" / "Camera01").mkdir(parents=True)
+        self.assertEqual(app.camera_folder([self.root / "leer", self.root]), self.root / "DCIM" / "Camera01")
 
 
 class CaptureTest(unittest.TestCase):

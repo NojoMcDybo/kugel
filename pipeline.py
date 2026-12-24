@@ -1,9 +1,11 @@
-"""Die Kette vom Video zum Gaussian Splat, in fünf Schritten. Zwei Arten Video:
-360-Video (2:1, Insta360) und normales Video (Handy, Kamera; „flach“).
+"""Die Kette vom Video zum Gaussian Splat, in fünf Schritten. Drei Arten Video: fertiges 360-Video (2:1),
+Rohdatei der Insta360 (.insv, je Linse ein Fischaugenbild) und normales Video (Handy, Kamera; „flach“).
 
-    1 pruefen     Video lesen (Auflösung, Bildrate, Dauer, Drehung, HDR), Art erkennen (360 oder flach)
+    1 pruefen     Video lesen (Auflösung, Bildrate, Dauer, Drehung, HDR), Art erkennen (360, insv oder flach);
+                  liegt es auf der Karte einer Kamera, erst auf den PC kopieren
     2 bilder      scharfe Einzelbilder wählen (ffmpeg blurdetect, das schärfste je Zeitfenster)
     3 ansichten   360: jedes Bild in normale Kamerabilder zerlegen (ffmpeg v360, 90° Blickwinkel);
+                  insv: dasselbe direkt aus den beiden Linsenbildern, mit der Vermessung aus der Datei (insv.py);
                   flach: nur auf die Arbeitsgröße bringen
     4 kamera      Kamerapositionen mit COLMAP: Merkmale, bei 360 ein Rig (Ansichten eines Bildes sind fest
                   verbunden), Zuordnung entlang der Zeit, globale Rekonstruktion
@@ -21,10 +23,12 @@ import math
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
 
+import insv
 import tools
 
 STEPS = ["pruefen", "bilder", "ansichten", "kamera", "training"]
@@ -48,17 +52,24 @@ _FLACH = {"schnell": {"bilder": 60, "size": 960, "overlap": 10},
           "gruendlich": {"bilder": 220, "size": 1600, "overlap": 15}}
 for _k, _v in _FLACH.items():
     PRESETS[_k]["flach"] = _v
+# Rohdatei der Insta360: Jede Linse sieht etwa 95° weit zur Seite. Ansichten bis 50° neben der Mitte passen noch
+# ganz hinein; so liegt keine Ansicht auf der Naht zwischen den Linsen.
+_INSV6 = [(y, 0) for y in (0, 50, 130, 180, 230, 310)]
+_INSV = {"schnell": _INSV6, "ausgewogen": _INSV6, "gruendlich": _INSV6 + [(0, 50), (0, -50), (180, 50), (180, -50)]}
 DEFAULT_PRESET = "ausgewogen"
 MIN_PIECE = 8  # kleinere Bruchstücke einer Aufnahme lohnen keinen eigenen Splat
 
 
 def kind_of(project: "Project") -> str:
-    """'360' oder 'flach' (aus Schritt 1); vor der Prüfung gilt 360."""
+    """'360', 'insv' oder 'flach' (aus Schritt 1); vor der Prüfung gilt 360."""
     return (project.step("pruefen").get("result") or {}).get("kind", "360")
 
 
 def effective(preset: dict, kind: str) -> dict:
     """Die Einstellungen einer Stufe für diese Art Video."""
+    if kind == "insv":
+        key = next(k for k, v in PRESETS.items() if v["label"] == preset["label"])
+        return {**preset, "views": _INSV[key], "aspect": 1.0}
     if kind != "flach":
         return {**preset, "aspect": 1.0}
     # Handy: schrittweiser Mapper. Der globale verliert sich bei kleinem Abstand zwischen den Bildern
@@ -274,6 +285,7 @@ class Runner:
                 project.save()
                 break
             sec = time.time() - t0
+            key = self._key(project, s, preset)  # Schritt 1 kann das Video erst auf den PC geholt haben
             project.update(s, status="done", progress=1.0, detail="", result=result, key=key,
                            seconds=round(sec, 1), finished=time.time(), eta=0)
             project.save()
@@ -351,9 +363,12 @@ class Runner:
         video = Path(project.data["video"])
         if not video.exists():
             raise StepError(f"Video nicht gefunden: {video}")
-        if video.suffix.lower() in (".insv", ".insp"):
-            raise StepError("Das ist eine Rohdatei der Insta360 (.insv). Bitte zuerst in Insta360 Studio als "
-                            "360-Video exportieren (MP4, 2:1) und dieses Video hinzufügen.")
+        if video.suffix.lower() == ".insp":
+            raise StepError("Das ist ein Foto der Insta360. Für einen Splat braucht es ein Video.")
+        if on_card(video):
+            video = self._holen(project, video, s)
+        if video.suffix.lower() == ".insv":
+            return self._pruefen_insv(project, video)
         r = subprocess.run([tools.tool("ffprobe"), "-v", "error", "-select_streams", "v:0", "-show_entries",
                             "stream=width,height,r_frame_rate,nb_frames,codec_name,color_transfer:"
                             "stream_side_data=rotation:stream_tags=rotate:format=duration",
@@ -387,6 +402,84 @@ class Runner:
         return {"width": w, "height": h, "fps": round(fps, 3), "duration": round(dur, 2), "kind": kind,
                 "hdr": hdr, "codec": st.get("codec_name"), "megapixel": round(w * h / 1e6, 1)}
 
+    def _holen(self, project: Project, video: Path, s: str) -> Path:
+        """Eine Aufnahme von der Karte der Kamera auf den PC kopieren, damit die Kamera wieder weg kann."""
+        files = [insv.first_file(video)]
+        second = insv.second_file(files[0])
+        if second and second.exists():
+            files.append(second)
+        total = sum(f.stat().st_size for f in files)
+        target = project.dir / "quelle"
+        if shutil.disk_usage(project.dir).free < total + 5e9:
+            raise StepError(f"Auf dem PC ist zu wenig Platz, um die Aufnahme zu kopieren ({total / 1e9:.1f} GB).".replace(".", ",", 1))
+        target.mkdir(exist_ok=True)
+        done = 0
+        for f in files:
+            tmp = target / (f.name + ".teil")
+            try:
+                with open(f, "rb") as src, open(tmp, "wb") as dst:
+                    while block := src.read(8 << 20):
+                        self._check()
+                        dst.write(block)
+                        done += len(block)
+                        self._progress(project, s, 0.95 * done / total,
+                                       f"Von der Kamera kopieren: {done / 1e6:.0f} von {total / 1e6:.0f} MB")
+            except OSError as e:
+                raise StepError(f"Das Kopieren von der Kamera ist abgebrochen. Kabel prüfen und noch einmal starten. ({e.strerror})") from None
+            finally:
+                if tmp.exists() and tmp.stat().st_size != f_size(f):
+                    tmp.unlink()
+            tmp.replace(target / f.name)
+        project.data["video"] = str(target / files[0].name)
+        return target / files[0].name
+
+    def _pruefen_insv(self, project: Project, video: Path) -> dict:
+        """Rohdatei der Insta360: beide Linsen finden und ihre Vermessung lesen."""
+        front = insv.first_file(video)
+        if front.name.upper().startswith("LRV"):
+            raise StepError("Das ist nur die kleine Vorschau der Kamera (LRV). Bitte die Datei nehmen, die mit VID beginnt.")
+        try:
+            meta = insv.read_meta(front)
+            offset = insv.best_offset(meta)
+            lenses = insv.parse_offset(offset)
+        except insv.InsvError as e:
+            raise StepError(str(e)) from None
+        if len(lenses) != 2:
+            raise StepError("Diese Aufnahme hat nur eine Linse. Für 360° muss das 360-Objektiv auf der Kamera stecken.")
+        tracks, dur = _tracks(front)
+        w, h = tracks[0]["width"], tracks[0]["height"]
+        files, layout = [front], "doppelt"  # beide Linsen nebeneinander in einem Bild
+        if len(tracks) > 1:
+            layout = "spuren_umgekehrt" if meta.get("stream_type") == 4 else "spuren"
+        elif abs(w / h - 1) < 0.02:
+            second = insv.second_file(front)
+            if not second or not second.exists():
+                name = second.name if second else "VID_…_10_….insv"
+                raise StepError(f"Die Datei der zweiten Linse fehlt: {name}. Sie gehört in denselben Ordner.")
+            t2, d2 = _tracks(second)
+            files, layout, dur = [front, second], "dateien", min(dur, d2)
+            if (t2[0]["width"], t2[0]["height"]) != (w, h):
+                raise StepError("Die Dateien der beiden Linsen passen nicht zusammen (verschiedene Größe).")
+        if layout == "doppelt":
+            w //= 2
+        if dur < 2:
+            raise StepError("Das Video ist kürzer als 2 Sekunden. Für einen Splat braucht es eine Fahrt durch den Raum.")
+        info = {"width": 2 * w, "height": h, "fps": round(tracks[0]["fps"], 3), "duration": round(dur, 2), "kind": "insv",
+                "hdr": False, "codec": tracks[0]["codec"], "megapixel": round(2 * w * h / 1e6, 1),
+                "kamera": meta.get("kamera", "Insta360"), "dateien": [str(f) for f in files], "aufbau": layout, "offset": offset}
+        with tempfile.TemporaryDirectory() as tmp:
+            xm, ym, _ = insv.pano_map(lenses, 1536, w, h)
+            maps = [Path(tmp) / "x.pgm", Path(tmp) / "y.pgm"]
+            insv.write_pgm(maps[0], xm)
+            insv.write_pgm(maps[1], ym)
+            inputs, graph = source(project, info, seek=min(1.0, dur / 2))
+            n = len(files)
+            subprocess.run([tools.tool("ffmpeg"), "-y", "-loglevel", "error", *inputs, "-i", str(maps[0]), "-i", str(maps[1]),
+                            "-filter_complex", f"{graph}format=gbrp[a];[a][{n}:v][{n + 1}:v]remap,scale=768:-1:flags=area[t]",
+                            "-map", "[t]", "-frames:v", "1", "-q:v", "4", str(project.dir / "titelbild.jpg")],
+                           creationflags=NO_WINDOW)
+        return info
+
     # --- 2 scharfe Bilder wählen -----------------------------------------------------------------------
     def _bilder(self, project: Project, preset: dict, s: str) -> dict:
         info = project.step("pruefen")["result"]
@@ -394,7 +487,7 @@ class Runner:
         target = min(preset["bilder"], max(8, int(dur * per_second(info))))
         cand_rate = min(fps, max(1.0, 3 * target / dur))  # etwa drei Kandidaten je gewähltem Bild
         expected = max(1, int(dur * cand_rate))
-        video = project.data["video"]
+        inputs, first = source(project, info)
         log = project.dir / "protokoll.txt"
         blur: list[tuple[int, float, float]] = []  # (Index, Zeit, Unschärfe)
         cur = {"n": None, "t": 0.0}
@@ -410,9 +503,9 @@ class Runner:
             if m and cur["n"] is not None:
                 blur.append((cur["n"], cur["t"], float(m.group(1))))
 
-        vf = f"fps={cand_rate:.4f},scale=960:-2,blurdetect=block_width=32:block_height=32,metadata=print:file=-"
-        code = self._exec([tools.tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-i", video, "-vf", vf,
-                           "-f", "null", "-"], on_line, log=None)
+        vf = f"{first}fps={cand_rate:.4f},scale=960:-2,blurdetect=block_width=32:block_height=32,metadata=print:file=-[b]"
+        code = self._exec([tools.tool("ffmpeg"), "-hide_banner", "-loglevel", "error", *inputs, "-filter_complex", vf,
+                           "-map", "[b]", "-f", "null", "-"], on_line, log=None)
         if code != 0 or not blur:
             raise StepError("Die Schärfe der Bilder ließ sich nicht messen (ffmpeg).")
         # je Zeitfenster das schärfste Bild (kleinster Unschärfewert)
@@ -428,7 +521,7 @@ class Runner:
             shutil.rmtree(d, ignore_errors=True)
             d.mkdir()
         sel = _any_of([f"eq(n\\,{n})" for n, _, _ in picks])
-        graph = (f"[0:v]fps={cand_rate:.4f},select='{sel}',{tonemap(info.get('hdr'))}split=2[a][b];[b]scale=480:-2[t]")
+        graph = (f"{first}fps={cand_rate:.4f},select='{sel}',{tonemap(info.get('hdr'))}split=2[a][b];[b]scale=480:-2[t]")
         total = len(picks)
 
         def on_prog(line: str):
@@ -436,7 +529,7 @@ class Runner:
             if m:
                 self._progress(project, s, 0.8 + 0.2 * int(m.group(1)) / total, f"Bilder speichern: {m.group(1)} von {total}")
 
-        code = self._exec([tools.tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y", "-i", video,
+        code = self._exec([tools.tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y", *inputs,
                            "-filter_complex", graph, "-map", "[a]", "-fps_mode", "passthrough", "-q:v", "2",
                            str(out / "f%04d.jpg"), "-map", "[t]", "-fps_mode", "passthrough", "-q:v", "5",
                            str(prev / "f%04d.jpg"), "-progress", "pipe:1", "-nostats"], on_prog, log=log)
@@ -462,6 +555,8 @@ class Runner:
         if kind_of(project) == "flach":
             return self._groesse(project, frames, img_root, size, s)
         views = preset["views"]
+        if kind_of(project) == "insv":
+            return self._ansichten_insv(project, frames, img_root, views, size, s)
         total = len(frames) * len(views)
         done = 0
         for k, (yaw, pitch) in enumerate(views):
@@ -485,6 +580,44 @@ class Runner:
             done += len(frames)
         return {"views": [{"yaw": y, "pitch": p} for y, p in views], "size": size, "count": total,
                 "per_frame": len(views)}
+
+    def _ansichten_insv(self, project: Project, frames: list[Path], img_root: Path, views, size: int, s: str) -> dict:
+        """Rohdatei: normale Kamerabilder direkt aus den Fischaugenbildern, jede Ansicht aus genau einer Linse."""
+        info = project.step("pruefen")["result"]
+        lenses = insv.parse_offset(info["offset"])
+        w, h = info["width"] // 2, info["height"]
+        maps = project.dir / "karten"
+        shutil.rmtree(maps, ignore_errors=True)
+        maps.mkdir()
+        cmd = [tools.tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y", "-start_number", "1", "-i",
+               str(project.dir / "bilder" / "f%04d.jpg")]
+        n = len(views)
+        graph = f"[0:v]format=gbrp,split={n}" + "".join(f"[s{k}]" for k in range(n))
+        out, tail = [], []
+        for k, (yaw, pitch) in enumerate(views):
+            which = insv.lens_for(lenses, insv.view_rotation(yaw, pitch)[:, 2])
+            # doppelt so groß abtasten und verkleinern: remap nimmt nur den nächsten Bildpunkt
+            xm, ym, seen = insv.view_map(lenses, which, yaw, pitch, 2 * size, w, h)
+            for name, m in (("x", xm), ("y", ym)):
+                insv.write_pgm(maps / f"{name}{k}.pgm", m)
+                cmd += ["-i", str(maps / f"{name}{k}.pgm")]
+            graph += f";[s{k}][{1 + 2 * k}:v][{2 + 2 * k}:v]remap,scale={size}:{size}:flags=area[o{k}]"
+            (img_root / f"v{k}").mkdir()
+            tail += ["-map", f"[o{k}]", "-q:v", "2", str(img_root / f"v{k}" / "f%04d.jpg")]
+            out.append({"yaw": yaw, "pitch": pitch, "linse": which, "ort": [round(float(v), 5) for v in lenses[which].pos],
+                        "sichtbar": round(seen, 3)})
+
+        def on_prog(line: str):
+            m = re.match(r"frame=(\d+)", line)
+            if m:
+                self._progress(project, s, int(m.group(1)) / len(frames), f"Ansichten: Bild {m.group(1)} von {len(frames)}")
+
+        code = self._exec([*cmd, "-filter_complex", graph, *tail, "-progress", "pipe:1", "-nostats"], on_prog,
+                          log=project.dir / "protokoll.txt")
+        shutil.rmtree(maps, ignore_errors=True)
+        if code != 0:
+            raise StepError("Die Ansichten ließen sich nicht aus den Linsenbildern schneiden (ffmpeg).")
+        return {"views": out, "size": size, "count": len(frames) * n, "per_frame": n}
 
     def _groesse(self, project: Project, frames: list[Path], img_root: Path, size: int, s: str) -> dict:
         """Normales Video: Bilder nur auf die Arbeitsgröße bringen (lange Seite = size), eine Ansicht je Bild."""
@@ -656,7 +789,10 @@ class Runner:
         rig_from_cam = _qmul(qy, qx)
         cam_from_rig = (rig_from_cam[0], -rig_from_cam[1], -rig_from_cam[2], -rig_from_cam[3])
         cam["cam_from_rig_rotation"] = [round(v, 9) for v in cam_from_rig]
-        cam["cam_from_rig_translation"] = [0, 0, 0]
+        # Ansicht einer Rohdatei: Die hintere Linse sitzt ein paar Zentimeter neben der vorderen
+        R = _qrot(*cam_from_rig)
+        pos = view.get("ort") or [0, 0, 0]
+        cam["cam_from_rig_translation"] = [round(-sum(R[i][j] * pos[j] for j in range(3)), 9) + 0.0 for i in range(3)]
         return cam
 
     @staticmethod
@@ -805,6 +941,47 @@ def tonemap(hdr) -> str:
         return ""
     return ("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,"
             "zscale=t=bt709:m=bt709:r=pc,format=yuvj420p,")
+
+
+def on_card(path: Path) -> bool:
+    """Liegt die Datei auf der Speicherkarte einer Kamera (Ordner DCIM ganz oben auf dem Laufwerk)?"""
+    return len(path.parts) > 2 and path.parts[1].upper() == "DCIM"
+
+
+def f_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:  # Kamera abgezogen
+        return -1
+
+
+def _tracks(video: Path) -> tuple[list[dict], float]:
+    """Bildspuren einer Datei (Breite, Höhe, Bildrate, Codec) und die Dauer in Sekunden."""
+    r = subprocess.run([tools.tool("ffprobe"), "-v", "error", "-select_streams", "v", "-show_entries",
+                        "stream=width,height,r_frame_rate,codec_name:format=duration", "-of", "json", str(video)],
+                       capture_output=True, text=True, creationflags=NO_WINDOW)
+    j = json.loads(r.stdout) if r.returncode == 0 and r.stdout else {}
+    out = []
+    for st in j.get("streams") or []:
+        num, den = (st.get("r_frame_rate") or "0/1").split("/")
+        if st.get("width") and st.get("codec_name") != "mjpeg":
+            out.append({"width": st["width"], "height": st["height"], "fps": float(num) / float(den or 1), "codec": st["codec_name"]})
+    if not out:
+        raise StepError(f"Das Video lässt sich nicht lesen: {video.name}")
+    return out, float(j.get("format", {}).get("duration", 0))
+
+
+def source(project: "Project", info: dict, seek: float = 0) -> tuple[list[str], str]:
+    """Eingänge für ffmpeg und der Anfang der Filterkette. Bei einer Rohdatei stehen beide Linsen nebeneinander."""
+    at = ["-ss", f"{seek:.2f}"] if seek else []
+    if info.get("kind") != "insv":
+        return [*at, "-i", project.data["video"]], "[0:v]"
+    inputs = []
+    for f in info["dateien"]:
+        inputs += [*at, "-noautorotate", "-i", f]
+    side = "hstack=inputs=2:shortest=1,"
+    return inputs, {"dateien": "[0:v][1:v]" + side, "spuren": "[0:v:0][0:v:1]" + side,
+                    "spuren_umgekehrt": "[0:v:1][0:v:0]" + side, "doppelt": "[0:v]"}[info["aufbau"]]
 
 
 def _qmul(a, b):
