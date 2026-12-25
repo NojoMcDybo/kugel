@@ -148,6 +148,13 @@ svg[data-icon] { width: 16px; height: 16px; flex: none; }
 .viewer-tools .n-btn { height: 32px; background: none; }
 .viewer-tools .n-btn:hover { background: var(--n-glass-hover); }
 .viewer-tools .n-btn.on { background: rgba(117,184,255,.18); color: #9bccff; }
+/* Freies Fliegen: nur noch das Bild und unten kurz die Tasten */
+.topbar, .quality, .steps, .overlay-info, .viewer-tools { transition: opacity .25s var(--n-ease); }
+.flying > .topbar, .flying > .quality, .flying > .steps, .flying .overlay-info, .flying .viewer-tools { opacity: 0; pointer-events: none; }
+.fly-hint { position: absolute; left: 50%; bottom: 22px; transform: translateX(-50%); display: flex; flex-wrap: wrap; justify-content: center; gap: 6px 16px; width: max-content; max-width: calc(100% - 36px); padding: 9px 18px; border-radius: 20px; font-size: 12px; color: var(--n-dim); z-index: 6; pointer-events: none; font-variant-numeric: tabular-nums; }
+.fly-hint[hidden] { display: none; }
+.fly-hint span { white-space: nowrap; }
+.fly-hint kbd { font: 600 11.5px var(--n-font-display); color: var(--n-text, #fff); margin-right: 6px; }
 .nebel { display: flex; align-items: center; gap: 8px; padding: 0 12px; font-size: 11.5px; color: var(--n-dim); white-space: nowrap; }
 .nebel input { -webkit-appearance: none; appearance: none; width: 130px; height: 18px; margin: 0; background: none; cursor: pointer; }
 .nebel input::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: linear-gradient(90deg, rgba(255,255,255,.7), rgba(255,255,255,.22) 50%, rgba(117,184,255,.75)); }

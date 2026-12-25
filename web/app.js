@@ -20,7 +20,7 @@ const ABOUT = {
 const nf = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 1 });
 const st = {
   z: null, p: null, id: localStorage.getItem("kugel.id"), step: null, manual: false,
-  icons: null, viewKey: "", viewer: null, pointsKey: "", splatKey: "", splatLoading: false, capture: null,
+  icons: null, viewKey: "", viewer: null, pointsKey: "", splatKey: "", loading: null, capture: null,
 };
 const clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 const isFlat = (p) => p?.steps?.pruefen?.result?.kind === "flach";
@@ -266,6 +266,7 @@ function renderView(p) {
   view.classList.toggle("dim", s.status === "running" && !!s.result);
   if (resKey === st.viewKey) { updateBusy(view, s); if (k === "training") splatInfo(s, s.result || {}); return; }
   st.viewKey = resKey;
+  if (st.loading && !(k === "training" && st.loading.id === p.id)) st.loading.stop.abort(); // sonst erscheint er später am falschen Ort
   const full = k === "kamera" || k === "training";
   view.classList.toggle("full", full);
   if (!full) st.viewer?.detach();
@@ -324,10 +325,26 @@ function renderView(p) {
   }
 }
 
+const FLY_KEYS = [["W A S D", "fliegen"], ["Maus", "umsehen"], ["E Q", "hoch, runter"], ["Shift", "schneller"], ["Mausrad", "Tempo"], ["Esc", "beenden"]]
+  .map(([k, t]) => `<span><kbd>${k}</kbd>${t}</span>`).join("");
+/** Kurzer Hinweis unten im Bild während des Fliegens. */
+function flyHint(html, ms) {
+  const el = $("#fly-hint");
+  el.innerHTML = html;
+  el.hidden = false;
+  clearTimeout(flyHint.h);
+  flyHint.h = setTimeout(() => (el.hidden = true), ms);
+}
+
 function viewer() {
   if (!st.viewer) {
     st.viewer = new Viewer();
     st.viewer.onFlight = (on) => $("#fly")?.classList.toggle("on", on);
+    st.viewer.onFly = (on) => {
+      $("#stage").classList.toggle("flying", on); // Karten ausblenden, damit das ganze Bild frei ist
+      if (on) { document.activeElement?.blur(); flyHint(FLY_KEYS, 7000); } else $("#fly-hint").hidden = true;
+    };
+    st.viewer.onTempo = (x) => flyHint(`Tempo ${nf.format(Math.round(x * 10) / 10)}×`, 1200);
   }
   return st.viewer;
 }
@@ -354,7 +371,7 @@ function piecesHtml(list) {
 async function showKamera(p, s, r) {
   const view = $("#view");
   view.innerHTML = `<div class="overlay-info n-liquid panel"><div class="big">${nf.format(r.registered)} von ${nf.format(r.images)} ${r.blickwinkel ? "Bildern" : "Ansichten"} verortet</div>
-    <div class="small">${nf.format(r.points)} Punkte · ${r.frames_on_path} Aufnahmeorte auf dem Weg (blau)${r.spruenge ? ` · <b>${r.spruenge} davon ${r.spruenge > 1 ? "springen" : "springt"} aus dem Weg</b>, der Splat wird dort unscharf` : ""}${r.blickwinkel ? ` · Objektiv ${nf.format(r.blickwinkel)}° breit` : ""}<br>Ziehen: drehen · Rechtsklick ziehen: verschieben · Mausrad: zoomen</div>
+    <div class="small">${nf.format(r.points)} Punkte · ${r.frames_on_path} Aufnahmeorte auf dem Weg (blau)${r.spruenge ? ` · <b>${r.spruenge} davon ${r.spruenge > 1 ? "springen" : "springt"} aus dem Weg</b>, der Splat wird dort unscharf` : ""}${r.blickwinkel ? ` · Objektiv ${nf.format(r.blickwinkel)}° breit` : ""}<br>Ziehen: drehen · Rechtsklick ziehen: verschieben · Mausrad: zoomen<br>W A S D und Maus: frei fliegen</div>
     ${r.stuecke ? piecesHtml(r.stuecke) : ""}</div>`;
   view.querySelectorAll("[data-stueck]").forEach((b) => {
     b.onclick = async () => {
@@ -366,10 +383,11 @@ async function showKamera(p, s, r) {
       } catch (e) { toast(e.message); b.disabled = false; b.textContent = "Eigene Aufnahme"; }
     };
   });
-  const v = viewer();
+  const v = viewer(), at = st.viewKey;
   v.attach(view);
   v.clear();
   const m = await meta(p);
+  if (at !== st.viewKey) return; // inzwischen weitergeklickt
   v.setScene(m);
   v.showPoints(m);
   st.splatKey = "";
@@ -380,7 +398,7 @@ function splatInfo(s, r) {
   if (!el) return;
   const live = s.status === "running";
   const it = live ? `Zwischenstand während des Trainings · ${rest(s.eta)}` : `${nf.format(r.splats)} Splats · ${nf.format(r.megabyte)} MB · ${nf.format(r.steps_per_second)} Schritte/s`;
-  const html = `<div class="big">${live ? `Training ${Math.round((s.progress || 0) * 100)} %` : "Splat fertig"}</div><div class="small">${it}<br>Ziehen: drehen · Rechtsklick ziehen: verschieben · Mausrad: zoomen</div>`;
+  const html = `<div class="big">${live ? `Training ${Math.round((s.progress || 0) * 100)} %` : "Splat fertig"}</div><div class="small">${it}<br>Ziehen: drehen · Rechtsklick ziehen: verschieben · Mausrad: zoomen<br>W A S D und Maus: frei fliegen</div>`;
   if (el.innerHTML !== html) el.innerHTML = html;
 }
 
@@ -393,12 +411,14 @@ async function showSplat(p, s, r) {
     view.innerHTML = `<div class="overlay-info n-liquid panel" id="splat-info"></div>
       <div class="viewer-tools n-liquid panel" id="vt">
         <button class="n-btn" id="fly"><svg data-icon="play"></svg>Kamerafahrt</button>
+        <button class="n-btn" id="free" title="Mit W A S D und der Maus durch den Splat fliegen"><svg data-icon="move"></svg>Fliegen</button>
         <button class="n-btn" id="overview" title="Zurück zur Startansicht"><svg data-icon="refresh"></svg>Startansicht</button>
         <label class="nebel" title="Links: Schlieren ausblenden. Mitte: wie trainiert. Rechts: Nebel als Stil."><span>Sauber</span><input type="range" id="nebel" min="0" max="1" step="0.01" aria-label="Sauber bis Nebel"><span>Nebel</span></label>
-        <button class="n-btn" id="open-folder"><svg data-icon="folder"></svg>Datei zeigen</button>
+        <button class="n-btn" id="open-folder" title="Datei zeigen" aria-label="Datei zeigen"><svg data-icon="folder"></svg></button>
       </div>`;
     hydrateIcons(view);
     $("#fly").onclick = () => (st.viewer.flight ? st.viewer.stopFlight() : st.viewer.playFlight());
+    $("#free").onclick = () => st.viewer.startFly();
     $("#overview").onclick = () => st.viewer.fit();
     const fog = $("#nebel");
     fog.value = localStorage.getItem("kugel.nebel") ?? "0.5";
@@ -415,13 +435,17 @@ async function showSplat(p, s, r) {
     st.splatKey = "";
   }
   splatInfo(s, r);
-  if (key === st.splatKey || st.splatLoading) return;
+  if (key === st.splatKey) return;
+  if (st.loading?.id === p.id && !st.loading.stop.signal.aborted) { st.loading.next = [p, s, r]; return; } // erst den laufenden zeigen
+  st.loading?.stop.abort();
+  const job = st.loading = { id: p.id, stop: new AbortController(), next: null }, signal = job.stop.signal;
   st.splatKey = key;
-  st.splatLoading = true;
   const v = viewer();
   if (st.splatId !== p.id) v.clear(); // andere Aufnahme: altes Bild und alten Blickpunkt nicht stehen lassen
   st.splatId = p.id;
-  v.setScene(await meta(p));
+  const m = await meta(p);
+  if (signal.aborted) return;
+  v.setScene(m);
   const card = document.createElement("div");
   card.className = "busy n-liquid panel";
   card.innerHTML = `<div class="what">${live ? "Neuer Zwischenstand" : "Splat wird geladen"}</div><div class="how">0 MB</div><div class="track"><i></i></div>`;
@@ -430,14 +454,17 @@ async function showSplat(p, s, r) {
     await v.showSplat(fileUrl(file), (f, got) => {
       $(".how", card).textContent = `${nf.format(Math.round(got / 1e5) / 10)} MB${f ? ` · ${Math.round(f * 100)} %` : ""}`;
       $(".track i", card).style.width = `${f * 100}%`;
-    });
+    }, { signal });
   } catch (e) {
-    toast(`Splat ließ sich nicht laden: ${e.message}`);
-    st.splatKey = "";
+    if (!signal.aborted) {
+      toast(`Splat ließ sich nicht laden: ${e.message}`);
+      st.splatKey = "";
+    }
   } finally {
     card.remove();
-    st.splatLoading = false;
+    if (st.loading === job) st.loading = null;
   }
+  if (job.next && !signal.aborted) showSplat(...job.next);
 }
 
 function renderEmpty() {

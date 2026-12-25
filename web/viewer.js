@@ -3,6 +3,9 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { SparkRenderer, SplatMesh, dyno } from "spark";
 
+// Tasten beim freien Fliegen: rechts, hoch, zurück
+const FLUG = { KeyW: [0, 0, -1], KeyS: [0, 0, 1], KeyA: [-1, 0, 0], KeyD: [1, 0, 0], KeyE: [0, 1, 0], KeyQ: [0, -1, 0] };
+const START = ["KeyW", "KeyA", "KeyS", "KeyD"];
 const WEG = 24; // so viele Aufnahmeorte kennt der Nebel-Regler auf der Grafikkarte
 
 /**
@@ -63,14 +66,19 @@ export class Viewer {
     this.path = [];
     this.flight = null;
     this.onFlight = null;
+    this.fly = null; // frei fliegen mit WASD und Maus
+    this.onFly = null;
+    this.onTempo = null;
+    this.tempo = 1; // vom Mausrad, bleibt bis zum Neuladen
     this.nebel = dyno.dynoFloat(0.5);
     new ResizeObserver(() => this.resize()).observe(this.host);
     this.controls.addEventListener("start", () => this.stopFlight());
     this.renderer.setAnimationLoop((t) => this.frame(t));
+    this.listenFly();
   }
 
   attach(parent) { parent.prepend(this.host); this.resize(); }
-  detach() { this.stopFlight(); this.host.remove(); }
+  detach() { this.stopFly(); this.stopFlight(); this.host.remove(); }
 
   resize() {
     const w = this.host.clientWidth || 1, h = this.host.clientHeight || 1;
@@ -89,6 +97,8 @@ export class Viewer {
     // Handy: die Kamera sah nur in eine Richtung, also zählt, wohin sie wirklich geschaut hat
     this.dirs = meta.flach && kams.every((k) => k.v)
       ? kams.map((k) => new THREE.Vector3(...k.v).applyQuaternion(this.world.quaternion).normalize()) : null;
+    const last = this.path.length - 1;
+    this.isWalk = !this.dirs && last > 6 && this.path[0].distanceTo(this.path[last]) > 0.6 * this.pathLength(); // Weg statt Raum
     this.lens = meta.objektiv || null; // Brennweite, Breite, Höhe in Bildpunkten
     // Stichprobe der echten Punkte (Weltkoordinaten) für Startansicht und Maßstab
     const flat = meta.punkte || [], n = flat.length / 6, step = Math.max(1, Math.floor(n / 3000));
@@ -105,6 +115,18 @@ export class Viewer {
     this.cos = Math.cos(Math.atan(Math.hypot(w, h) / 2 / f)); // halber Blickwinkel über die Bilddiagonale
   }
 
+  pathLength() { return this.path.slice(1).reduce((sum, p, i) => sum + p.distanceTo(this.path[i]), 0); }
+
+  /** Höhe des Weges an dieser Stelle: Mittel der Aufnahmeorte, nahe zählen viel mehr. */
+  pathHeight(p) {
+    let sum = 0, weight = 0;
+    for (const q of this.path) {
+      const w = 1 / ((q.x - p.x) ** 2 + (q.z - p.z) ** 2 + (0.05 * this.mass) ** 2) ** 2;
+      sum += w * q.y; weight += w;
+    }
+    return sum / weight;
+  }
+
   /** Regler sauber (0) – wie trainiert (0,5) – Nebel (1). Wirkt sofort, ohne neu zu laden. */
   setNebel(v) {
     this.nebel.value = v;
@@ -112,6 +134,7 @@ export class Viewer {
   }
 
   clear(keepSplat = false) {
+    this.stopFly();
     this.stopFlight();
     for (const obj of [...this.content.children]) {
       if (keepSplat && obj === this.splat) continue;
@@ -152,8 +175,8 @@ export class Viewer {
     this.content.add(line, dots);
   }
 
-  async showSplat(url, onProgress, { refit = false } = {}) {
-    const res = await fetch(url);
+  async showSplat(url, onProgress, { refit = false, signal } = {}) {
+    const res = await fetch(url, { signal });
     if (!res.ok) throw new Error("Splat-Datei nicht gefunden");
     const total = Number(res.headers.get("Content-Length")) || 0;
     const reader = res.body.getReader();
@@ -172,6 +195,7 @@ export class Viewer {
     const mesh = new SplatMesh({ fileBytes: bytes.buffer, fileName: "splat.ply",
       objectModifier: this.weg ? nebelModifier(this.nebel, dyno.dynoFloat(this.weit), this.weg, this.blick, this.cos) : undefined });
     await mesh.initialized;
+    if (signal?.aborted) { mesh.dispose?.(); return; } // inzwischen ist etwas anderes zu sehen
     const first = !this.splat;
     if (this.splat) { this.content.remove(this.splat); this.splat.dispose?.(); } else this.clear(false);
     this.splat = mesh;
@@ -184,13 +208,14 @@ export class Viewer {
     const pts = this.path.length ? this.path : [new THREE.Vector3()];
     const c = pts.reduce((a, p) => a.add(p), new THREE.Vector3()).divideScalar(pts.length);
     const r = Math.max(1, ...pts.map((p) => p.distanceTo(c)));
+    this.stopFly();
     this.stopFlight();
     if (inside && this.dirs) {
       this.fitPhone(r);
       return;
     }
-    const long = pts.slice(1).reduce((sum, p, i) => sum + p.distanceTo(pts[i]), 0);
-    if (inside && pts.length > 7 && pts[0].distanceTo(pts[pts.length - 1]) > 0.6 * long) {
+    const long = this.pathLength();
+    if (inside && this.isWalk) {
       // ein Weg statt eines Raums: auf dem Weg stehen und nach vorne schauen; hinter seinen Enden ist alles unscharf
       const at = (q) => pts[Math.round(q * (pts.length - 1))];
       this.camera.position.copy(at(0.15));
@@ -250,6 +275,7 @@ export class Viewer {
    */
   playFlight() {
     if (this.path.length < 3) return false;
+    this.stopFly();
     const calm = (list, k) => list.map((_, i) => {
       const part = list.slice(Math.max(0, i - k), i + k + 1);
       return part.reduce((a, p) => a.add(p), new THREE.Vector3()).divideScalar(part.length);
@@ -267,15 +293,103 @@ export class Viewer {
   stopFlight() {
     if (!this.flight) return;
     this.flight = null;
+    this.release();
+    this.onFlight?.(false);
+  }
+
+  /** Kamera steht frei im Raum: die Maus dreht danach wieder um einen Punkt kurz vor ihr. */
+  release() {
     this.controls.enabled = true;
     const dir = new THREE.Vector3();
     this.camera.getWorldDirection(dir);
     this.controls.target.copy(this.camera.position).add(dir.multiplyScalar(1.5));
-    this.onFlight?.(false);
+  }
+
+  // --- Frei fliegen -----------------------------------------------------------------------------------
+  /** Tasten und Maus. Es zählt der Ort der Taste (code), nicht der Buchstabe, damit jede Tastaturbelegung passt. */
+  listenFly() {
+    const canvas = this.renderer.domElement;
+    addEventListener("keydown", (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (!this.fly) { // W, A, S oder D genügt zum Losfliegen, außer beim Tippen
+        const typing = e.target.isContentEditable || e.target.matches?.("textarea, select, input:not([type=range])");
+        if (START.includes(e.code) && !e.repeat && !typing && this.host.isConnected) { this.startFly(e.code); e.preventDefault(); }
+        return;
+      }
+      if (e.code === "Escape") this.stopFly();
+      else if (FLUG[e.code] || e.code.startsWith("Shift")) this.fly.keys.add(e.code);
+      else return;
+      e.preventDefault();
+    });
+    addEventListener("keyup", (e) => this.fly?.keys.delete(e.code));
+    addEventListener("blur", () => this.fly?.keys.clear()); // sonst fliegt man nach einem Fensterwechsel weiter
+    addEventListener("mousemove", (e) => {
+      if (!this.fly || !(document.pointerLockElement === canvas || this.fly.drag)) return;
+      if (Math.abs(e.movementX) > 300 || Math.abs(e.movementY) > 300) return; // Chrome unter Windows meldet selten wilde Sprünge
+      this.fly.yaw -= e.movementX * 0.0022;
+      this.fly.pitch = Math.max(-1.5, Math.min(1.5, this.fly.pitch - e.movementY * 0.0022));
+    });
+    addEventListener("mouseup", () => { if (this.fly) this.fly.drag = false; });
+    canvas.addEventListener("mousedown", () => {
+      if (!this.fly || document.pointerLockElement === canvas) return;
+      this.fly.drag = true; // solange der Browser die Maus nicht hergibt: ziehen zum Umsehen
+      this.grab();
+    });
+    canvas.addEventListener("wheel", (e) => {
+      if (!this.fly) return;
+      this.tempo = Math.max(0.1, Math.min(10, this.tempo * (e.deltaY < 0 ? 1.2 : 1 / 1.2)));
+      this.onTempo?.(this.tempo);
+      e.preventDefault();
+    }, { passive: false });
+    document.addEventListener("pointerlockchange", () => {
+      if (document.pointerLockElement === canvas) { if (this.fly) this.fly.held = true; else document.exitPointerLock(); }
+      else if (this.fly?.held) this.stopFly(); // Esc gibt die Maus frei und beendet das Fliegen
+    });
+  }
+
+  /** Maus einfangen. Kurz nach Esc lehnt der Browser das ab; dann bleibt das Ziehen. */
+  grab() {
+    try { this.renderer.domElement.requestPointerLock()?.catch?.(() => {}); } catch { /* nicht erlaubt */ }
+  }
+
+  startFly(code) {
+    if (this.fly || !this.path.length) return;
+    this.stopFlight();
+    const look = new THREE.Euler().setFromQuaternion(this.camera.quaternion, "YXZ");
+    this.controls.enabled = false;
+    this.fly = { keys: new Set(code ? [code] : []), v: new THREE.Vector3(), yaw: look.y, pitch: look.x, held: false, drag: false };
+    this.grab();
+    this.onFly?.(true);
+  }
+
+  stopFly() {
+    if (!this.fly) return;
+    this.fly = null;
+    if (document.pointerLockElement === this.renderer.domElement) document.exitPointerLock();
+    this.release();
+    this.onFly?.(false);
+  }
+
+  /** Ein Bild weiter: Tempo läuft weich an und aus. Der Maßstab kommt aus der Aufnahme, COLMAP kennt keine Meter. */
+  moveFly(dt) {
+    const f = this.fly, want = new THREE.Vector3();
+    this.camera.rotation.set(f.pitch, f.yaw, 0, "YXZ");
+    for (const k of f.keys) want.add(new THREE.Vector3(...(FLUG[k] || [0, 0, 0])));
+    want.applyAxisAngle(this.camera.up, f.yaw); // nur die Richtung, nicht die Neigung: Wer zum Boden schaut, taucht nicht ein
+    const fast = f.keys.has("ShiftLeft") || f.keys.has("ShiftRight") ? 3 : 1;
+    if (want.lengthSq() > 1e-6) want.normalize().multiplyScalar(0.4 * this.mass * this.tempo * fast);
+    f.v.lerp(want, 1 - Math.exp(-9 * dt));
+    const before = this.isWalk ? this.pathHeight(this.camera.position) : 0;
+    this.camera.position.addScaledVector(f.v, dt);
+    if (this.isWalk) this.camera.position.y += this.pathHeight(this.camera.position) - before; // bergauf nicht in den Boden
   }
 
   frame(t) {
-    if (this.flight) {
+    const dt = Math.min(0.1, (t - (this.last ?? t)) / 1000);
+    this.last = t;
+    if (this.fly) {
+      this.moveFly(dt);
+    } else if (this.flight) {
       const f = this.flight;
       const u = Math.min(1, (performance.now() - f.t0) / f.dur);
       const e = u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2; // sanft an- und auslaufen
