@@ -46,12 +46,13 @@ _RING6 = [(y, 0) for y in range(0, 360, 60)]
 _RING8 = [(y, 0) for y in range(0, 360, 45)]
 PRESETS = {
     "schnell": {"label": "Schnell", "bilder": 36, "views": _RING6, "size": 640, "features": 4096,
-                "steps": 4000, "overlap": 6},
+                "steps": 4000, "overlap": 6, "splats": 500_000},
     "ausgewogen": {"label": "Ausgewogen", "bilder": 72, "views": _RING6, "size": 960, "features": 4096,
-                   "steps": 12000, "overlap": 6},
+                   "steps": 12000, "overlap": 6, "splats": 1_000_000},
     "gruendlich": {"label": "Gründlich", "bilder": 140, "views": _RING8 + [(0, 90)], "size": 1280,
-                   "features": 4096, "steps": 30000, "overlap": 6},
+                   "features": 4096, "steps": 30000, "overlap": 6, "splats": 2_500_000},
 }
+# splats: Obergrenze. Ein Wald wuchs sonst in „Ausgewogen“ auf über 2 Millionen Splats und fast 500 MB.
 # 360°: Merkmale und Überlappung bleiben in jeder Stufe gleich. Jedes Bild wird mit allen Ansichten der nächsten Bilder
 # verglichen, die Zeit wächst also mit dem Quadrat der Merkmale. 4096 lagen im Wald schon bei 0,5 Pixel Fehler.
 # Normales Video: ein Bild sieht viel weniger als ein 360-Bild, also mehr Bilder; size = lange Bildseite
@@ -1034,11 +1035,11 @@ class Runner:
             if files:
                 n = int(re.findall(r"\d+", files[-1].stem)[-1])
                 if n != seen["n"]:
-                    seen.update(n=n, t=now)
+                    # Tempo des letzten Stücks: Mit mehr Splats wird das Training langsamer
+                    seen.update(rate=(now - seen["t"]) / max(1, n - seen["n"]), n=n, t=now)
                     project.update(s, preview=files[-1].name)
-                # zwischen zwei Zwischenständen anhand der gemessenen Geschwindigkeit weiterzählen
-                rate = (seen["t"] - t0) / max(1, seen["n"])
-                guess = min(steps, seen["n"] + (now - seen["t"]) / max(1e-4, rate)) if seen["n"] else 0
+                # bis zum nächsten Zwischenstand weiterzählen, aber nie darüber hinaus
+                guess = min(steps, n + 0.95 * every, n + (now - seen["t"]) / max(1e-4, seen["rate"]))
             else:
                 guess = 0
             if guess:
@@ -1051,7 +1052,7 @@ class Runner:
         code = self._exec([tools.tool("brush"), str(training_folder(project)), "--total-steps", str(steps),
                            "--export-every", str(every), "--export-path", str(out),
                            "--export-name", "zwischen_{iter}.ply", "--max-resolution", str(preset["size"]),
-                           "--eval-every", str(steps * 10)], cwd=cache, log=project.dir / "protokoll.txt",
+                           "--eval-every", str(steps * 10), "--max-splats", str(preset["splats"])], cwd=cache, log=project.dir / "protokoll.txt",
                           on_tick=on_tick)
         files = snapshots()
         if code != 0 or not files:

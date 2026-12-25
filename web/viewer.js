@@ -189,7 +189,14 @@ export class Viewer {
       this.fitPhone(r);
       return;
     }
-    if (inside && this.path.length) {
+    const long = pts.slice(1).reduce((sum, p, i) => sum + p.distanceTo(pts[i]), 0);
+    if (inside && pts.length > 7 && pts[0].distanceTo(pts[pts.length - 1]) > 0.6 * long) {
+      // ein Weg statt eines Raums: auf dem Weg stehen und nach vorne schauen; hinter seinen Enden ist alles unscharf
+      const at = (q) => pts[Math.round(q * (pts.length - 1))];
+      this.camera.position.copy(at(0.15));
+      this.controls.target.copy(at(0.45)).setY(at(0.15).y + 0.3 * (at(0.45).y - at(0.15).y) - 0.04 * long);
+      this.camera.fov = 75;
+    } else if (inside && this.path.length) {
       const far = pts.reduce((a, p) => (p.distanceTo(c) > a.distanceTo(c) ? p : a), pts[0]);
       this.camera.position.copy(far).add(far.clone().sub(c).setY(0).normalize().multiplyScalar(0.4 * r));
       this.camera.position.y = c.y + 0.15 * r;

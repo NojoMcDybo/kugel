@@ -107,6 +107,15 @@ Beispielraum, 15 Sekunden Video, Stufe „Schnell“:
 | Kamerapositionen | 4,7 min | 216 von 216 verortet, mittlerer Fehler 6 cm |
 | Splat | 54 s | 102.631 Splats, 24 MB |
 
+Echter Waldweg aus der Rohdatei der Insta360, 24 Sekunden, Kamera vor der Brust, Stufe „Ausgewogen“:
+
+| Schritt | Dauer | Ergebnis |
+|---|---|---|
+| Bilder | 13 s | 72 von 216 Bildern ausgewählt |
+| Ansichten | 30 s | 432 Ansichten, 45 % der Linsenbilder ausgeblendet (die Person selbst) |
+| Kamerapositionen | 17 min | 432 von 432 verortet, keine Sprünge im Weg |
+| Splat | 8 min | 1.000.000 Splats, 236 MB (ohne Obergrenze 2,5 Millionen und 595 MB, sichtbar nicht besser) |
+
 Die meiste Zeit kostet das Zuordnen der Bilder in COLMAP. Das läuft ohne NVIDIA nur auf dem Prozessor.
 
 ## Werkzeuge
