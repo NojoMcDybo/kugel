@@ -6,6 +6,7 @@ Rohdatei der Insta360 (.insv, je Linse ein Fischaugenbild) und normales Video (H
     2 bilder      scharfe Einzelbilder wählen (ffmpeg blurdetect, das schärfste je Zeitfenster)
     3 ansichten   360: jedes Bild in normale Kamerabilder zerlegen (ffmpeg v360, 90° Blickwinkel);
                   insv: dasselbe direkt aus den beiden Linsenbildern, mit der Vermessung aus der Datei (insv.py);
+                  dabei wird ausgeblendet, wer die Kamera trägt (maske.py);
                   flach: nur auf die Arbeitsgröße bringen
     4 kamera      Kamerapositionen mit COLMAP: Merkmale, bei 360 ein Rig (Ansichten eines Bildes sind fest
                   verbunden), Zuordnung entlang der Zeit, globale Rekonstruktion
@@ -20,15 +21,20 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import numpy as np
+
 import insv
+import maske
 import tools
 
 STEPS = ["pruefen", "bilder", "ansichten", "kamera", "training"]
@@ -120,6 +126,80 @@ def units(step: str, preset: dict, info: dict | None, done: dict | None = None) 
     if step == "kamera":
         return n * len(preset["views"]) * mpx * 2
     return preset["steps"] * max(0.25, mpx / 0.41)  # Trainingsschritte, normiert auf 640 × 640
+
+
+def section(project: "Project") -> tuple[float, float]:
+    """Genutzter Abschnitt des Videos: Beginn und Länge in Sekunden (ohne Auswahl das ganze Video)."""
+    dur = (project.step("pruefen").get("result") or {}).get("duration") or 0
+    a, b = project.data.get("abschnitt") or (0, dur)
+    a = min(max(0.0, a), max(0.0, dur - 2))
+    return a, max(2.0, min(b, dur) - a)
+
+
+def set_section(project: "Project", a: float, b: float):
+    """Abschnitt wählen; das ganze Video zählt als keine Auswahl."""
+    dur = (project.step("pruefen").get("result") or {}).get("duration") or 0
+    if not (math.isfinite(a) and math.isfinite(b)):
+        raise ValueError("Der Abschnitt ist ungültig.")
+    a, b = max(0.0, float(a)), min(float(b), dur)
+    if b - a < 2:
+        raise ValueError("Der Abschnitt muss mindestens 2 Sekunden lang sein.")
+    project.data["abschnitt"] = None if a < 0.05 and b > dur - 0.05 else [round(a, 2), round(b, 2)]
+
+
+def used_info(project: "Project") -> dict | None:
+    """Eckdaten des Videos mit der Länge des genutzten Abschnitts (für Bilderzahl und Zeitschätzung)."""
+    info = project.step("pruefen").get("result")
+    return {**info, "duration": section(project)[1]} if info else None
+
+
+LONG, SECTION = 60, 30  # ab dieser Länge (s) schlägt Kugel einen Abschnitt vor; so lang ist er
+STRIP, STRIP_W, STRIP_H = 12, 72, 108  # Filmstreifen: Anzahl und Größe der Bilder (hochkant, der Streifen ist schmal)
+
+
+def title_time(dur: float) -> float:
+    """Zeitpunkt fürs Titelbild: am Anfang greift man oft noch an die Kamera."""
+    return 1 + SECTION / 2 if dur > LONG else min(1.0, dur / 2)
+
+
+def training_folder(project: "Project") -> Path:
+    """Ordner, aus dem Brush trainiert. Ohne Masken einfach colmap/. Mit Masken braucht Brush eine eigene Anordnung:
+    Es sucht die Maske zu X/v0/f0001.jpg unter X/masks/f0001.png, und das Bild über das Ende seines Pfads.
+    Darum bekommt jede Ansicht ein eigenes X. Liegt eine Maske falsch, ignoriert Brush sie ohne Hinweis."""
+    colmap, masks, out = project.dir / "colmap", project.dir / "masken", project.dir / "training"
+    shutil.rmtree(out, ignore_errors=True)
+    if not masks.exists():
+        return colmap
+
+    def link(a: Path, b: Path):
+        b.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(a, b)
+        except OSError:  # z. B. exFAT kennt keine Verknüpfungen
+            shutil.copyfile(a, b)
+    for f in (colmap / "sparse").rglob("*.*"):
+        link(f, out / f.relative_to(colmap))
+    for f in (colmap / "images").glob("*/*.jpg"):
+        view = f.parent.name
+        link(f, out / f"ansicht_{view}" / view / f.name)
+        link(masks / view / f"{f.name}.png", out / f"ansicht_{view}" / "masks" / f"{f.stem}.png")
+    return out
+
+
+def film_strip(project: "Project", inputs: list[Path], dur: float, graph: str):
+    """streifen.jpg: kleine Bilder über die ganze Länge, zum Auswählen des Abschnitts. Fehlt es, geht es auch ohne."""
+    def one(i: int) -> bytes:
+        more = [a for f in inputs[1:] for a in ("-i", str(f))]
+        r = subprocess.run([tools.tool("ffmpeg"), "-loglevel", "error", "-noautorotate" if more else "-autorotate", "-ss",
+                            f"{(i + 0.5) * dur / STRIP:.2f}", "-i", str(inputs[0]), *more, "-filter_complex", f"[0:v]{graph}[o]",
+                            "-map", "[o]", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                           capture_output=True, creationflags=NO_WINDOW)
+        return r.stdout if len(r.stdout) == STRIP_W * STRIP_H * 3 else bytes(STRIP_W * STRIP_H * 3)
+    with ThreadPoolExecutor(4) as pool:
+        img = np.concatenate([np.frombuffer(b, np.uint8).reshape(STRIP_H, STRIP_W, 3) for b in pool.map(one, range(STRIP))], axis=1)
+    subprocess.run([tools.tool("ffmpeg"), "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{STRIP_W * STRIP}x{STRIP_H}",
+                    "-i", "-", "-frames:v", "1", "-q:v", "4", str(project.dir / "streifen.jpg")], input=img.tobytes(),
+                   capture_output=True, creationflags=NO_WINDOW)
 
 
 def per_second(info: dict) -> int:
@@ -217,7 +297,7 @@ class Runner:
     def estimate(self, project: Project, preset_key: str) -> dict:
         """Geschätzte Sekunden je Schritt für eine Qualitätsstufe (bereits fertige Schritte zählen 0)."""
         preset = effective(PRESETS[preset_key], kind_of(project))
-        info = project.step("pruefen").get("result")
+        info = used_info(project)
         out, total = {}, 0.0
         for s in STEPS:
             st = project.step(s)
@@ -236,6 +316,8 @@ class Runner:
         parts = {"video": project.data["video"]}
         if STEPS.index(s) >= 1:
             parts["bilder"] = preset["bilder"]
+            if project.data.get("abschnitt"):
+                parts["abschnitt"] = project.data["abschnitt"]
         if STEPS.index(s) >= 2:
             parts["views"] = preset["views"]
             parts["size"] = preset["size"]
@@ -290,7 +372,10 @@ class Runner:
                            seconds=round(sec, 1), finished=time.time(), eta=0)
             project.save()
             preset = effective(PRESETS[preset_key], kind_of(project))
-            self._learn(s, sec, units(s, preset, project.step("pruefen").get("result"), project.data["steps"]))
+            if s == "pruefen" and result["duration"] > LONG and "abschnitt" not in project.data:
+                set_section(project, 1, 1 + SECTION)  # über das ganze Video verteilt lägen die Bilder zu weit auseinander
+                project.save()
+            self._learn(s, sec, units(s, preset, used_info(project), project.data["steps"]))
         self.current = None
         self.proc = None
 
@@ -396,7 +481,8 @@ class Runner:
         hdr = st.get("color_transfer") in ("arib-std-b67", "smpte2084")
         thumb = project.dir / "titelbild.jpg"
         size = "768:-1" if kind == "360" else "-1:384"
-        subprocess.run([tools.tool("ffmpeg"), "-y", "-loglevel", "error", "-ss", f"{min(1.0, dur / 2):.2f}", "-i",
+        film_strip(project, [video], dur, tonemap(hdr) + f"scale={STRIP_W}:{STRIP_H}:force_original_aspect_ratio=increase,crop={STRIP_W}:{STRIP_H}")
+        subprocess.run([tools.tool("ffmpeg"), "-y", "-loglevel", "error", "-ss", f"{title_time(dur):.2f}", "-i",
                         str(video), "-frames:v", "1", "-vf", tonemap(hdr) + f"scale={size}", "-q:v", "4", str(thumb)],
                        creationflags=NO_WINDOW)
         return {"width": w, "height": h, "fps": round(fps, 3), "duration": round(dur, 2), "kind": kind,
@@ -441,7 +527,7 @@ class Runner:
         try:
             meta = insv.read_meta(front)
             offset = insv.best_offset(meta)
-            lenses = insv.parse_offset(offset)
+            lenses = insv.parse_offset(offset, meta.get("fenster"))
         except insv.InsvError as e:
             raise StepError(str(e)) from None
         if len(lenses) != 2:
@@ -466,28 +552,36 @@ class Runner:
             raise StepError("Das Video ist kürzer als 2 Sekunden. Für einen Splat braucht es eine Fahrt durch den Raum.")
         info = {"width": 2 * w, "height": h, "fps": round(tracks[0]["fps"], 3), "duration": round(dur, 2), "kind": "insv",
                 "hdr": False, "codec": tracks[0]["codec"], "megapixel": round(2 * w * h / 1e6, 1),
-                "kamera": meta.get("kamera", "Insta360"), "dateien": [str(f) for f in files], "aufbau": layout, "offset": offset}
+                "kamera": meta.get("kamera", "Insta360"), "dateien": [str(f) for f in files], "aufbau": layout, "offset": offset,
+                "fenster": meta.get("fenster")}
         with tempfile.TemporaryDirectory() as tmp:
             xm, ym, _ = insv.pano_map(lenses, 1536, w, h)
             maps = [Path(tmp) / "x.pgm", Path(tmp) / "y.pgm"]
             insv.write_pgm(maps[0], xm)
             insv.write_pgm(maps[1], ym)
-            inputs, graph = source(project, info, seek=min(1.0, dur / 2))
+            inputs, graph = source(project, info, seek=title_time(dur))
             n = len(files)
             subprocess.run([tools.tool("ffmpeg"), "-y", "-loglevel", "error", *inputs, "-i", str(maps[0]), "-i", str(maps[1]),
                             "-filter_complex", f"{graph}format=gbrp[a];[a][{n}:v][{n + 1}:v]remap,scale=768:-1:flags=area[t]",
                             "-map", "[t]", "-frames:v", "1", "-q:v", "4", str(project.dir / "titelbild.jpg")],
                            creationflags=NO_WINDOW)
+            # Filmstreifen: Blick der vorderen Linse nach vorne, nur aus deren Datei
+            if layout == "dateien":
+                xm, ym, _ = insv.view_map(lenses, 0, 0, 0, 320, w, h)
+                insv.write_pgm(maps[0], xm)
+                insv.write_pgm(maps[1], ym)
+                film_strip(project, [front, *maps], dur, f"format=gbrp[a];[a][1:v][2:v]remap,scale={STRIP_H}:{STRIP_H}:flags=area,crop={STRIP_W}:{STRIP_H}")
         return info
 
     # --- 2 scharfe Bilder wählen -----------------------------------------------------------------------
     def _bilder(self, project: Project, preset: dict, s: str) -> dict:
         info = project.step("pruefen")["result"]
-        dur, fps = info["duration"], info["fps"]
+        start, dur = section(project)
+        fps = info["fps"]
         target = min(preset["bilder"], max(8, int(dur * per_second(info))))
         cand_rate = min(fps, max(1.0, 3 * target / dur))  # etwa drei Kandidaten je gewähltem Bild
         expected = max(1, int(dur * cand_rate))
-        inputs, first = source(project, info)
+        inputs, first = source(project, info, seek=start, length=dur)
         log = project.dir / "protokoll.txt"
         blur: list[tuple[int, float, float]] = []  # (Index, Zeit, Unschärfe)
         cur = {"n": None, "t": 0.0}
@@ -539,7 +633,7 @@ class Runner:
         blurs = [b for _, _, b in picks]
         all_b = sorted(b for _, _, b in blur)
         median = all_b[len(all_b) // 2]
-        meta = [{"datei": f.name, "zeit": round(t, 3), "unschaerfe": round(b, 3)} for f, (_, t, b) in zip(files, picks)]
+        meta = [{"datei": f.name, "zeit": round(start + t, 3), "unschaerfe": round(b, 3)} for f, (_, t, b) in zip(files, picks)]
         (out / "auswahl.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
         return {"count": len(files), "candidates": len(blur), "frames": meta,
                 "median_all": round(median, 3), "median_chosen": round(sorted(blurs)[len(blurs) // 2], 3)}
@@ -550,6 +644,7 @@ class Runner:
         frames = sorted(src.glob("f*.jpg"))
         img_root = project.dir / "colmap" / "images"
         shutil.rmtree(project.dir / "colmap", ignore_errors=True)
+        shutil.rmtree(project.dir / "masken", ignore_errors=True)
         img_root.mkdir(parents=True)
         size = preset["size"]
         if kind_of(project) == "flach":
@@ -584,7 +679,7 @@ class Runner:
     def _ansichten_insv(self, project: Project, frames: list[Path], img_root: Path, views, size: int, s: str) -> dict:
         """Rohdatei: normale Kamerabilder direkt aus den Fischaugenbildern, jede Ansicht aus genau einer Linse."""
         info = project.step("pruefen")["result"]
-        lenses = insv.parse_offset(info["offset"])
+        lenses = insv.parse_offset(info["offset"], info.get("fenster"))
         w, h = info["width"] // 2, info["height"]
         maps = project.dir / "karten"
         shutil.rmtree(maps, ignore_errors=True)
@@ -593,11 +688,12 @@ class Runner:
                str(project.dir / "bilder" / "f%04d.jpg")]
         n = len(views)
         graph = f"[0:v]format=gbrp,split={n}" + "".join(f"[s{k}]" for k in range(n))
-        out, tail = [], []
+        out, tail, places = [], [], []
         for k, (yaw, pitch) in enumerate(views):
             which = insv.lens_for(lenses, insv.view_rotation(yaw, pitch)[:, 2])
             # doppelt so groß abtasten und verkleinern: remap nimmt nur den nächsten Bildpunkt
             xm, ym, seen = insv.view_map(lenses, which, yaw, pitch, 2 * size, w, h)
+            places.append((xm[::2, ::2], ym[::2, ::2]))
             for name, m in (("x", xm), ("y", ym)):
                 insv.write_pgm(maps / f"{name}{k}.pgm", m)
                 cmd += ["-i", str(maps / f"{name}{k}.pgm")]
@@ -610,14 +706,40 @@ class Runner:
         def on_prog(line: str):
             m = re.match(r"frame=(\d+)", line)
             if m:
-                self._progress(project, s, int(m.group(1)) / len(frames), f"Ansichten: Bild {m.group(1)} von {len(frames)}")
+                self._progress(project, s, 0.7 * int(m.group(1)) / len(frames), f"Ansichten: Bild {m.group(1)} von {len(frames)}")
 
         code = self._exec([*cmd, "-filter_complex", graph, *tail, "-progress", "pipe:1", "-nostats"], on_prog,
                           log=project.dir / "protokoll.txt")
         shutil.rmtree(maps, ignore_errors=True)
         if code != 0:
             raise StepError("Die Ansichten ließen sich nicht aus den Linsenbildern schneiden (ffmpeg).")
-        return {"views": out, "size": size, "count": len(frames) * n, "per_frame": n}
+        hidden = self._masken(project, frames, lenses, places, w, h, s)
+        return {"views": out, "size": size, "count": len(frames) * n, "per_frame": n, "maske": hidden}
+
+    def _masken(self, project: Project, frames: list[Path], lenses, places, w: int, h: int, s: str) -> float:
+        """Wer die Kamera trägt, ist in jedem Bild. Masken nach masken/ schreiben, so benannt wie COLMAP sie sucht.
+        Gibt zurück, welcher Anteil der Linsenbilder ausgeblendet wird; 0 = niemand gefunden, dann ohne Masken."""
+        self._progress(project, s, 0.72, "Dich selbst im Bild finden")
+        small = 240
+        raw = subprocess.run([tools.tool("ffmpeg"), "-loglevel", "error", "-start_number", "1", "-i",
+                              str(project.dir / "bilder" / "f%04d.jpg"), "-vf", f"scale={2 * small}:{small}:flags=area",
+                              "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, creationflags=NO_WINDOW).stdout
+        if len(raw) != len(frames) * small * 2 * small * 3:
+            raise StepError("Die Bilder ließen sich nicht lesen (ffmpeg).")
+        img = np.frombuffer(raw, np.uint8).reshape(len(frames), small, 2 * small, 3)
+        self._check()
+        masks, share = maske.find([img[:, :, :small], img[:, :, small:]], [insv.circle(l, small) for l in lenses])
+        if share < 0.01:
+            return 0
+        both = np.concatenate(masks, axis=2)
+        for k, (xm, ym) in enumerate(places):
+            folder = project.dir / "masken" / f"v{k}"
+            folder.mkdir(parents=True)
+            for f, visible in zip(frames, maske.in_view(both, xm, ym, h)):
+                (folder / f"{f.name}.png").write_bytes(maske.png(visible))
+            self._check()
+            self._progress(project, s, 0.8 + 0.2 * (k + 1) / len(places), f"Masken: Ansicht {k + 1} von {len(places)}")
+        return round(share, 3)
 
     def _groesse(self, project: Project, frames: list[Path], img_root: Path, size: int, s: str) -> dict:
         """Normales Video: Bilder nur auf die Arbeitsgröße bringen (lange Seite = size), eine Ansicht je Bild."""
@@ -666,6 +788,8 @@ class Runner:
         log = project.dir / "protokoll.txt"
         colmap = tools.tool("colmap")
         cpu = ["--FeatureExtraction.use_gpu", "0"]
+        if av.get("maske"):
+            cpu += ["--ImageReader.mask_path", str(project.dir / "masken")]
 
         # 4a Merkmale (SIFT) — 0 bis 45 %
         def on_feat(line: str):
@@ -911,7 +1035,7 @@ class Runner:
 
         cache = project.dir.parent / "_brush_cache"  # Brush legt hier seine Grafikkarten-Abstimmung ab
         cache.mkdir(exist_ok=True)
-        code = self._exec([tools.tool("brush"), str(project.dir / "colmap"), "--total-steps", str(steps),
+        code = self._exec([tools.tool("brush"), str(training_folder(project)), "--total-steps", str(steps),
                            "--export-every", str(every), "--export-path", str(out),
                            "--export-name", "zwischen_{iter}.ply", "--max-resolution", str(preset["size"]),
                            "--eval-every", str(steps * 10)], cwd=cache, log=project.dir / "protokoll.txt",
@@ -919,6 +1043,7 @@ class Runner:
         files = snapshots()
         if code != 0 or not files:
             raise StepError("Brush hat das Training nicht abgeschlossen. Details stehen im Protokoll.")
+        shutil.rmtree(project.dir / "training", ignore_errors=True)
         final = out / "ergebnis.ply"
         shutil.copyfile(files[-1], final)
         for f in files[:-1]:  # nur ein paar Zwischenstände behalten (Platz)
@@ -971,9 +1096,11 @@ def _tracks(video: Path) -> tuple[list[dict], float]:
     return out, float(j.get("format", {}).get("duration", 0))
 
 
-def source(project: "Project", info: dict, seek: float = 0) -> tuple[list[str], str]:
+def source(project: "Project", info: dict, seek: float = 0, length: float = 0) -> tuple[list[str], str]:
     """Eingänge für ffmpeg und der Anfang der Filterkette. Bei einer Rohdatei stehen beide Linsen nebeneinander."""
     at = ["-ss", f"{seek:.2f}"] if seek else []
+    if length and length < info["duration"] - 0.01:
+        at += ["-t", f"{length:.2f}"]
     if info.get("kind") != "insv":
         return [*at, "-i", project.data["video"]], "[0:v]"
     inputs = []
@@ -1004,6 +1131,19 @@ def _ply_count(path: Path) -> int:
     return int(m.group(1)) if m else 0
 
 
+def path_spikes(centres: list) -> list[int]:
+    """Aufnahmeorte, die aus dem Weg herausspringen: weit weg von Vorgänger und Nachfolger, die selbst nah beieinander
+    liegen. So bewegt sich niemand; COLMAP hat diese Bilder falsch verortet, obwohl sie als „verortet“ zählen."""
+    c = np.array(centres, float)
+    if len(c) < 8:
+        return []
+    before, here, after = c[:-2], c[1:-1], c[2:]
+    usual = np.median(np.linalg.norm(np.diff(c, axis=0), axis=1))
+    away = np.minimum(np.linalg.norm(here - before, axis=1), np.linalg.norm(after - here, axis=1))
+    near = np.maximum(np.linalg.norm(after - before, axis=1), usual)
+    return [int(i) + 1 for i in np.nonzero(away > 3 * near)[0]]
+
+
 def write_preview(folder: Path, flat: bool, n_img: int) -> dict:
     """vorschau_punkte.json für die 3D-Ansicht aus colmap/txt: Punkte, Kameras mit Blickrichtung, oben, Objektiv.
     Gibt das Ergebnis von Schritt 4 zurück (n_img: Zahl der Bilder, die verortet werden sollten)."""
@@ -1015,7 +1155,7 @@ def write_preview(folder: Path, flat: bool, n_img: int) -> dict:
         data["objektiv"] = [round(float(cams[0][4]), 1), int(cams[0][2]), int(cams[0][3])]  # Brennweite, Breite, Höhe
     (folder / "vorschau_punkte.json").write_text(json.dumps(data), encoding="utf-8")
     out = {"registered": registered, "images": n_img, "points": len(points) // 6, "frames_on_path": len(centers),
-           "share": round(registered / max(1, n_img), 3)}
+           "share": round(registered / max(1, n_img), 3), "spruenge": len(path_spikes([c["c"] for c in centers]))}
     if flat and cams:  # geschätzte Brennweite -> Blickwinkel, zum Prüfen
         out["brennweite"] = data["objektiv"][0]
         out["blickwinkel"] = round(math.degrees(2 * math.atan(data["objektiv"][1] / 2 / float(cams[0][4]))), 1)

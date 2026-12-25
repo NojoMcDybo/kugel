@@ -7,11 +7,13 @@ import tempfile
 import threading
 import unittest
 import urllib.request
+import zlib
 from pathlib import Path
 
 import numpy as np
 
 import insv
+import maske
 import pipeline as pl
 
 
@@ -297,6 +299,180 @@ class InsvTest(unittest.TestCase):
         self.assertIsNone(app.camera_folder([self.root]))
         (self.root / "DCIM" / "Camera01").mkdir(parents=True)
         self.assertEqual(app.camera_folder([self.root / "leer", self.root]), self.root / "DCIM" / "Camera01")
+
+
+class RealCameraTest(unittest.TestCase):
+    """Aufbau wie in einer echten Datei der ONE R (Zahlen verändert): Fassung 1, das Video ist ein Ausschnitt des Vermessungsbildes."""
+    OFFSET = "2_1480_1516_1519_-0.1_0.1_-179.5_1480_4554_1519_0.6_0.2_1.3_6080_3040_3105"
+    WINDOW = [3040, 3040, 2880, 2880, 0, 0]
+
+    def test_window_is_cut_not_scaled(self):
+        lens = insv.parse_offset(self.OFFSET, self.WINDOW)[0]
+        self.assertAlmostEqual(lens.centre[0], 1516 - 80, places=6)
+        edge = np.array([[np.sin(np.radians(100)), 0, np.cos(np.radians(100))]]) @ lens.rot.T
+        u, v, _ = lens.project(edge, 2880)
+        self.assertAlmostEqual(float(np.hypot(u - lens.centre[0], v - lens.centre[1])[0]), 1480, delta=1.5)
+
+    def test_picture_lies_on_its_side(self):
+        # im Rohbild der vorderen Linse ist der Himmel links, bei der hinteren rechts
+        up = np.array([0, -1, 0.0])
+        front, back = insv.parse_offset(self.OFFSET, self.WINDOW)
+        for lens, sign in ((front, -1), (back, 1)):
+            u, _, _ = lens.project(lens.rot[:, 2] + 0.3 * up, 2880)
+            self.assertGreater(sign * (float(u) - 1440), 200)
+
+    def test_window_in_file(self):
+        def num(tag, v):
+            return bytes([tag << 3, v & 0x7F | 0x80, v >> 7])
+        window = num(1, 3040) + num(2, 3040) + num(3, 2880) + num(4, 2880)
+        meta = bytes([27 << 3 & 0x7F | 2 | 0x80, 27 >> 4, len(window)]) + window
+        body = meta + struct.pack("<BBI", 1, 1, len(meta))
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "a.insv"
+            f.write_bytes(body + bytes(32) + struct.pack("<II", len(body) + insv.FOOTER, 3) + insv.MAGIC)
+            self.assertEqual(insv.read_meta(f), {"fenster": self.WINDOW})
+
+
+class MaskTest(unittest.TestCase):
+    """Wer die Kamera trägt, wird ausgeblendet; die Umgebung bleibt."""
+
+    @staticmethod
+    def scene(body: bool, n=24, size=120):
+        rng = np.random.default_rng(1)
+        world = np.kron(rng.integers(30, 200, (60, 160, 1)), np.ones((4, 4, 1))) * np.array([0.7, 1.0, 0.5])  # grünlich
+        y, x = np.mgrid[0:size, 0:size]
+        circle = np.hypot(x - 59.5, y - 59.5) < 57
+        frames = np.empty((n, size, size, 3), np.uint8)
+        for i in range(n):
+            f = world[i:i + size, 7 * i:7 * i + size].copy()
+            if body:
+                f[(x > 80)] = (230, 60, 20)                     # Jacke
+                f[(x > 95) & (y > 50) & (y < 62)] = (20, 20, 25)  # Gurt darauf
+                if i % 6 == 0:
+                    f[20:40, 50:82] = (230, 60, 20)             # Arm, nur manchmal im Bild
+            f[~circle] = 0
+            frames[i] = f
+        return frames, circle, x
+
+    def test_body_and_arm_are_hidden(self):
+        frames, circle, x = self.scene(True)
+        (m,), share = maske.find([frames], [circle])
+        inside, outside = circle & (x > 86), circle & (x < 45)
+        self.assertGreater(m[1][inside].mean(), 0.97)
+        self.assertLess(m[1][outside].mean(), 0.02)
+        self.assertGreater(m[6][24:36, 54:70].mean(), 0.9)   # Arm im Bild
+        self.assertLess(m[7][24:36, 54:70].mean(), 0.1)      # dieselbe Stelle ohne Arm
+        self.assertTrue(0.2 < share < 0.45, share)
+
+    def test_nobody_there(self):
+        frames, circle, _ = self.scene(False)
+        self.assertLess(maske.find([frames], [circle])[1], 0.01)
+
+    def test_camera_standing_still(self):
+        frames, circle, _ = self.scene(False)
+        still = np.repeat(frames[:1], 24, 0)  # alles steht fest: nichts ausblenden statt alles
+        self.assertEqual(maske.find([still], [circle])[1], 0)
+
+    def test_mask_in_view_at_full_size(self):
+        lenses = insv.parse_offset(RealCameraTest.OFFSET, RealCameraTest.WINDOW)
+        masks = np.zeros((1, 240, 480), bool)
+        masks[0, :, 240:] = True  # die ganze hintere Linse ausblenden
+        for yaw, lens, hidden in ((0, 0, 0.0), (180, 1, 1.0)):
+            xm, ym, _ = insv.view_map(lenses, lens, yaw, 0, 320, 2880, 2880)
+            visible = next(maske.in_view(masks, xm, ym, 2880))
+            self.assertAlmostEqual(1 - visible.mean(), hidden, delta=0.01)
+        masks[:] = False
+        masks[0, :120] = True  # obere Hälfte des Rohbildes; das Bild liegt auf der Seite, also eine Seite der Ansicht
+        xm, ym, _ = insv.view_map(lenses, 0, 0, 0, 320, 2880, 2880)
+        visible = next(maske.in_view(masks, xm, ym, 2880))
+        self.assertGreater(abs(visible[:, :120].mean() - visible[:, 200:].mean()), 0.95)
+
+    def test_png(self):
+        data = maske.png(np.array([[True, False], [False, True], [True, True]]))
+        self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(struct.unpack(">II", data[16:24]), (2, 3))
+        start = data.index(b"IDAT") + 4
+        self.assertEqual(zlib.decompress(data[start:-16]), b"\0\xff\0\0\0\xff\0\xff\xff")
+
+
+class PathTest(unittest.TestCase):
+    """Verortet heißt nicht richtig verortet: Sprünge im Weg werden gemeldet."""
+
+    def test_spikes(self):
+        t = np.linspace(0, 6, 40)
+        walk = np.stack([t, 0.05 * np.sin(9 * t), 0.3 * t ** 1.5], 1)
+        self.assertEqual(pl.path_spikes(walk.tolist()), [])
+        broken = walk.copy()
+        broken[12] += (3, 1, 0)
+        broken[30] -= (0, 0, 5)
+        self.assertEqual(pl.path_spikes(broken.tolist()), [12, 30])
+        turn = np.stack([np.cos(t), 0 * t, np.sin(t)], 1)  # im Kreis gehen ist kein Sprung
+        self.assertEqual(pl.path_spikes(turn.tolist()), [])
+        self.assertEqual(pl.path_spikes(walk[:3].tolist()), [])
+
+
+class TrainingFolderTest(unittest.TestCase):
+    """Brush sucht die Maske zu X/v0/f0001.jpg unter X/masks/f0001.png."""
+
+    def test_masks_lie_where_brush_looks(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "v.mp4").write_bytes(b"x")
+            p = pl.Project.create(root, root / "v.mp4")
+            self.assertEqual(pl.training_folder(p), p.dir / "colmap")  # ohne Masken bleibt alles beim Alten
+            for v in ("v0", "v1"):
+                for n in ("f0001.jpg", "f0002.jpg"):
+                    for f in (p.dir / "colmap" / "images" / v / n, p.dir / "masken" / v / f"{n}.png"):
+                        f.parent.mkdir(parents=True, exist_ok=True)
+                        f.write_text(f"{f.parent.parent.name} {v} {n}")
+            (p.dir / "colmap" / "sparse" / "0").mkdir(parents=True)
+            (p.dir / "colmap" / "sparse" / "0" / "images.bin").write_bytes(b"i")
+            out = pl.training_folder(p)
+            self.assertTrue((out / "sparse" / "0" / "images.bin").exists())
+            for v in ("v0", "v1"):
+                for n in ("f0001", "f0002"):
+                    hits = [f for f in out.rglob("*.jpg") if f.as_posix().endswith(f"{v}/{n}.jpg")]
+                    self.assertEqual(len(hits), 1)  # so sucht Brush das Bild
+                    mask = hits[0].parent.parent / "masks" / f"{n}.png"
+                    self.assertEqual(mask.read_text(), f"masken {v} {n}.jpg")
+
+
+class SectionTest(unittest.TestCase):
+    """Aus langen Videos wird nur ein Abschnitt genutzt."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        (root / "v.mp4").write_bytes(b"x")
+        self.p = pl.Project.create(root, root / "v.mp4")
+        self.p.update("pruefen", status="done", result={"kind": "360", "duration": 394.0, "width": 5760, "height": 2880, "fps": 24})
+        self.r = pl.Runner(root / "_l.json")
+
+    def test_choose(self):
+        self.assertEqual(pl.section(self.p), (0, 394))
+        pl.set_section(self.p, 14, 38)
+        self.assertEqual(pl.section(self.p), (14, 24))
+        self.assertEqual(pl.used_info(self.p)["duration"], 24)
+        pl.set_section(self.p, -5, 999)  # ganzes Video
+        self.assertIsNone(self.p.data["abschnitt"])
+        for a, b in ((10, 11), (50, 20), (float("nan"), 5)):
+            with self.assertRaises(ValueError):
+                pl.set_section(self.p, a, b)
+
+    def test_only_later_steps_become_stale(self):
+        preset = pl.effective(pl.PRESETS["schnell"], "360")
+        before = {s: self.r._key(self.p, s, preset) for s in pl.STEPS}
+        pl.set_section(self.p, 14, 38)
+        after = {s: self.r._key(self.p, s, preset) for s in pl.STEPS}
+        self.assertEqual(before["pruefen"], after["pruefen"])
+        for s in pl.STEPS[1:]:
+            self.assertNotEqual(before[s], after[s])
+
+    def test_ffmpeg_reads_only_the_section(self):
+        info = self.p.step("pruefen")["result"]
+        self.assertEqual(pl.source(self.p, info, seek=14, length=24)[0][:4], ["-ss", "14.00", "-t", "24.00"])
+        self.assertEqual(pl.source(self.p, info, length=394)[0], ["-i", self.p.data["video"]])
 
 
 class CaptureTest(unittest.TestCase):

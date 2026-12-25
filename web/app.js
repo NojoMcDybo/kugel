@@ -22,6 +22,7 @@ const st = {
   z: null, p: null, id: localStorage.getItem("kugel.id"), step: null, manual: false,
   icons: null, viewKey: "", viewer: null, pointsKey: "", splatKey: "", splatLoading: false, capture: null,
 };
+const clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 const isFlat = (p) => p?.steps?.pruefen?.result?.kind === "flach";
 const label = (p, k) => (k === "ansichten" && isFlat(p) ? "Bildgröße" : LABEL[k]);
 const about = (p, k) => (isFlat(p) && ABOUT_FLAT[k]) || ABOUT[k];
@@ -72,7 +73,7 @@ function renderList() {
     else if (p.error) { dot = "err"; txt = `Fehler bei ${LABEL[p.error]}`; }
     else if (p.last_done === "training") { dot = "done"; txt = "Splat fertig"; }
     else if (p.last_done) { txt = `bis ${LABEL[p.last_done]}`; }
-    const meta = [txt, p.duration ? `${Math.round(p.duration)} s` : ""].filter(Boolean).join(" · ");
+    const meta = [txt, p.duration ? (p.duration < 60 ? `${Math.round(p.duration)} s` : `${clock(p.duration)} min`) : ""].filter(Boolean).join(" · ");
     const thumb = p.thumb ? `style="background-image:url('/dateien/${encodeURIComponent(p.id)}/titelbild.jpg')"` : "";
     return `<button class="item${p.id === st.id && !st.capture?.open ? " active" : ""}" data-id="${esc(p.id)}" title="${esc(p.name)}">
       <span class="thumb" ${thumb}></span>
@@ -124,7 +125,7 @@ function renderTopbar(p) {
   const pills = [];
   if (i) {
     pills.push(`<span class="n-pill">${i.width} × ${i.height}</span>`, `<span class="n-pill">${nf.format(i.fps)} Bilder/s</span>`,
-      `<span class="n-pill">${nf.format(i.duration)} s</span>`);
+      `<span class="n-pill">${i.duration < 60 ? `${nf.format(i.duration)} s` : `${clock(i.duration)} min`}</span>`);
   }
   if (i?.hdr) pills.push(`<span class="n-pill">HDR</span>`);
   if (p.steps.training.status === "done") pills.push(`<span class="n-pill ok">Splat fertig</span>`);
@@ -175,7 +176,7 @@ function stepSub(s, k) {
   if (s.status === "cancelled") return "abgebrochen";
   if (s.status === "done") {
     const r = s.result || {};
-    const what = { pruefen: r.duration ? `${nf.format(r.duration)} s Video` : "", bilder: `${r.count} Bilder`,
+    const what = { pruefen: r.duration ? (r.duration < 60 ? `${nf.format(r.duration)} s Video` : `${clock(r.duration)} min`) : "", bilder: `${r.count} Bilder`,
       ansichten: r.flach ? `${r.width} × ${r.height}` : `${nf.format(r.count || 0)} Ansichten`, kamera: `${Math.round((r.share || 0) * 100)} % verortet`,
       training: `${nf.format(r.splats || 0)} Splats` }[k];
     return `${what} · ${dur(s.seconds)}`;
@@ -197,6 +198,56 @@ function renderSteps(p) {
   }
 }
 
+// ---------- Abschnitt des Videos ----------
+function sectionHtml(p, r, s) {
+  return `<div class="cut"><div class="cut-h"><b>Abschnitt für den Splat</b><span id="cut-t"></span></div>
+    <div class="cut-strip" id="cut" style="background-image:url('${fileUrl("streifen.jpg", s.finished)}')">
+      <i class="cut-off l"></i><i class="cut-off r"></i>
+      <div class="cut-win" tabindex="0" role="slider" aria-label="Abschnitt verschieben" aria-valuemin="0" aria-valuemax="${Math.round(r.duration)}"><b class="h l"></b><b class="h r"></b></div>
+    </div>
+    <p class="cut-tip">Am besten 20 bis 40 Sekunden, in denen du langsam gehst und niemand durchs Bild läuft. Rahmen ziehen zum Verschieben, Ränder ziehen zum Kürzen.</p></div>`;
+}
+function sectionInit(p, r) {
+  const strip = $("#cut");
+  if (!strip) return;
+  const D = r.duration, win = $(".cut-win", strip), MIN = Math.min(4, D);
+  let [a, b] = p.abschnitt || [0, D];
+  const draw = () => {
+    win.style.left = `${(a / D) * 100}%`; win.style.width = `${((b - a) / D) * 100}%`;
+    $(".cut-off.l", strip).style.width = `${(a / D) * 100}%`; $(".cut-off.r", strip).style.width = `${100 - (b / D) * 100}%`;
+    win.setAttribute("aria-valuenow", Math.round(a)); win.setAttribute("aria-valuetext", `${clock(a)} bis ${clock(b)}`);
+    $("#cut-t").textContent = b - a > D - 0.1 ? "ganzes Video" : `${clock(a)} – ${clock(b)} · ${Math.round(b - a)} s`;
+  };
+  const save = async () => {
+    try { await api(`/api/abschnitt/${encodeURIComponent(p.id)}`, { von: a, bis: b }); }
+    catch (e) { toast(e.message); [a, b] = p.abschnitt || [0, D]; draw(); }
+  };
+  strip.onpointerdown = (e) => {
+    const h = e.target.closest(".h"), box = strip.getBoundingClientRect(), at = (x) => ((x - box.left) / box.width) * D;
+    const mode = h ? (h.classList.contains("l") ? "l" : "r") : "m", len = b - a;
+    if (mode === "m" && !e.target.closest(".cut-win")) { a = Math.max(0, Math.min(D - len, at(e.clientX) - len / 2)); b = a + len; draw(); }
+    const x0 = e.clientX, a0 = a, b0 = b;
+    strip.setPointerCapture(e.pointerId);
+    strip.onpointermove = (m) => {
+      const d = ((m.clientX - x0) / box.width) * D;
+      if (mode === "l") a = Math.max(0, Math.min(b - MIN, a0 + d));
+      else if (mode === "r") b = Math.min(D, Math.max(a + MIN, b0 + d));
+      else { a = Math.max(0, Math.min(D - len, a0 + d)); b = a + len; }
+      draw();
+    };
+    strip.onpointerup = strip.onpointercancel = () => { strip.onpointermove = strip.onpointerup = strip.onpointercancel = null; save(); };
+    e.preventDefault(); win.focus();
+  };
+  win.onkeydown = (e) => {
+    const d = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+    if (!d) return;
+    if (e.shiftKey) b = Math.min(D, Math.max(a + MIN, b + d));
+    else { const len = b - a; a = Math.max(0, Math.min(D - len, a + d)); b = a + len; }
+    draw(); e.preventDefault(); clearTimeout(win.h); win.h = setTimeout(save, 400);
+  };
+  draw();
+}
+
 // ---------- Ansicht je Schritt ----------
 function busyCard(s, what) {
   return `<div class="busy n-liquid panel"><div class="what">${esc(what)}</div><div class="how">${esc(s.detail || "")}${s.eta != null ? ` · ${rest(s.eta)}` : ""}</div><div class="track"><i style="width:${(s.progress || 0) * 100}%"></i></div></div>`;
@@ -211,7 +262,7 @@ function updateBusy(view, s) {
 function renderView(p) {
   const view = $("#view");
   const k = st.step, s = p.steps[k];
-  const resKey = JSON.stringify([p.id, k, s.status, s.finished || 0, s.preview || ""]);
+  const resKey = JSON.stringify([p.id, k, s.status, s.finished || 0, s.preview || "", k === "pruefen" ? p.abschnitt : 0]);
   view.classList.toggle("dim", s.status === "running" && !!s.result);
   if (resKey === st.viewKey) { updateBusy(view, s); if (k === "training") splatInfo(s, s.result || {}); return; }
   st.viewKey = resKey;
@@ -226,19 +277,21 @@ function renderView(p) {
   if (s.status !== "done" && !(k === "training" && s.preview)) {
     view.classList.remove("full");
     view.innerHTML = `<div class="v-head"><h2>${label(p, k)}</h2><span class="sub">${s.status === "running" ? "läuft" : "noch nicht berechnet"}</span></div>
-      ${s.status === "running" ? busyCard(s, `${label(p, k)} wird berechnet`) : ""}<p class="lead">${about(p, k)}</p>`;
+      ${s.status === "running" ? busyCard(s, `${label(p, k)} ${["bilder", "kamera"].includes(k) || (k === "ansichten" && !isFlat(p)) ? "werden" : "wird"} berechnet`) : ""}<p class="lead">${about(p, k)}</p>`;
     return;
   }
   const r = s.result || {};
   if (k === "pruefen") {
     view.innerHTML = `<div class="v-head"><h2>Video</h2><span class="sub path" title="${esc(p.video)}">${esc(p.video.split(/[\\/]/).pop())}</span></div>
       <div class="pano${r.kind === "flach" ? " flat" : ""}" style="background-image:url('${fileUrl("titelbild.jpg", s.finished)}')"></div>
+      ${r.duration > 8 ? sectionHtml(p, r, s) : ""}
       <div class="tiles">
         <div class="tile"><div class="k">Auflösung</div><div class="v">${r.width} × ${r.height}</div></div>
         <div class="tile"><div class="k">Bildrate</div><div class="v">${nf.format(r.fps)}<small>Bilder/s</small></div></div>
-        <div class="tile"><div class="k">Dauer</div><div class="v">${nf.format(r.duration)}<small>s</small></div></div>
+        <div class="tile"><div class="k">Dauer</div><div class="v">${r.duration < 60 ? `${nf.format(r.duration)}<small>s</small>` : `${clock(r.duration)}<small>min</small>`}</div></div>
         <div class="tile"><div class="k">Art</div><div class="v">${r.kind === "flach" ? `Handy<small>${r.width > r.height ? "quer" : "hochkant"}</small>` : r.kind === "insv" ? `360°<small>zwei Linsen</small>` : `360°<small>2 : 1</small>`}</div></div>
       </div>`;
+    sectionInit(p, r);
   } else if (k === "bilder") {
     const fr = r.frames || [];
     const bs = fr.map((f) => f.unschaerfe), lo = Math.min(...bs), hi = Math.max(...bs);
@@ -254,11 +307,12 @@ function renderView(p) {
   } else if (k === "ansichten") {
     const n = p.steps.bilder.result?.count || 1;
     view.innerHTML = `<div class="v-head"><h2>Ansichten</h2><span class="sub">${r.per_frame} Ansichten je 360-Bild · ${r.size} × ${r.size} px · ${nf.format(r.count)} insgesamt</span></div>
+      ${r.maske ? `<p class="lead">Dunkel ist, was mit der Kamera mitgeht, also du selbst. Diese Stellen (${Math.round(r.maske * 100)} % der Linsenbilder) lässt Kugel beim Rechnen weg.</p>` : ""}
       <div class="scrub"><span>Bild</span><input type="range" min="1" max="${n}" value="1" id="scrub"><span id="scrub-v">1 / ${n}</span></div>
       <div class="views-grid" id="views" style="grid-template-columns:repeat(${Math.min(r.per_frame, 6)},1fr)"></div>`;
     const draw = (i) => {
       const f = `f${String(i).padStart(4, "0")}.jpg`;
-      $("#views").innerHTML = r.views.map((v, j) => `<figure><img src="${fileUrl(`colmap/images/v${j}/${f}`, s.finished)}" alt=""><figcaption>${v.pitch ? (v.pitch > 0 ? "oben" : "unten") + (v.linse === 1 ? " hinten" : "") : `${v.yaw}°`}</figcaption></figure>`).join("");
+      $("#views").innerHTML = r.views.map((v, j) => `<figure><div class="shot"><img src="${fileUrl(`colmap/images/v${j}/${f}`, s.finished)}" alt="">${r.maske ? `<img class="mask" src="${fileUrl(`masken/v${j}/${f}.png`, s.finished)}" alt="">` : ""}</div><figcaption>${v.pitch ? (v.pitch > 0 ? "oben" : "unten") + (v.linse === 1 ? " hinten" : "") : `${v.yaw}°`}</figcaption></figure>`).join("");
       $("#scrub-v").textContent = `${i} / ${n}`;
     };
     draw(1);
@@ -300,7 +354,7 @@ function piecesHtml(list) {
 async function showKamera(p, s, r) {
   const view = $("#view");
   view.innerHTML = `<div class="overlay-info n-liquid panel"><div class="big">${nf.format(r.registered)} von ${nf.format(r.images)} ${r.blickwinkel ? "Bildern" : "Ansichten"} verortet</div>
-    <div class="small">${nf.format(r.points)} Punkte · ${r.frames_on_path} Aufnahmeorte auf dem Weg (blau)${r.blickwinkel ? ` · Objektiv ${nf.format(r.blickwinkel)}° breit` : ""}<br>Ziehen: drehen · Rechtsklick ziehen: verschieben · Mausrad: zoomen</div>
+    <div class="small">${nf.format(r.points)} Punkte · ${r.frames_on_path} Aufnahmeorte auf dem Weg (blau)${r.spruenge ? ` · <b>${r.spruenge} davon ${r.spruenge > 1 ? "springen" : "springt"} aus dem Weg</b>, der Splat wird dort unscharf` : ""}${r.blickwinkel ? ` · Objektiv ${nf.format(r.blickwinkel)}° breit` : ""}<br>Ziehen: drehen · Rechtsklick ziehen: verschieben · Mausrad: zoomen</div>
     ${r.stuecke ? piecesHtml(r.stuecke) : ""}</div>`;
   view.querySelectorAll("[data-stueck]").forEach((b) => {
     b.onclick = async () => {

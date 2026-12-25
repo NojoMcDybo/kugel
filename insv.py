@@ -25,6 +25,7 @@ MAGIC = b"8db42d694ccc418790edff439fe026bf"
 FOOTER = 72  # 32 Füllbytes, Länge des Anhangs (u32), Version (u32), MAGIC
 _TEXT = {2: "kamera", 5: "offset", 53: "offset_v2", 54: "offset_v3"}  # Felder der Beschreibung (Protobuf)
 _NUMBER = {131: "stream_type"}
+_WINDOW = 27  # Ausschnitt: Vermessungsbild Breite, Höhe -> Videobild Breite, Höhe, Versatz x, y
 
 
 class InsvError(Exception):
@@ -108,6 +109,11 @@ def read_meta(path: Path) -> dict:
                 out[_TEXT[tag]] = v.decode("utf-8", "replace")
             elif tag in _NUMBER and isinstance(v, int):
                 out[_NUMBER[tag]] = v
+            elif tag == _WINDOW and isinstance(v, bytes):
+                w = dict(_fields(v))
+                signed = [x - (1 << 64) if x >> 63 else x for x in (w.get(i, 0) for i in range(1, 7))]
+                if all(signed[:4]):
+                    out["fenster"] = signed
     except IndexError:
         pass  # abgeschnitten: was bis dahin gelesen wurde, reicht oft
     return out
@@ -172,11 +178,19 @@ def _vendor(yaw, pitch, roll, half_turn: bool) -> np.ndarray:
     return m @ _rz(np.pi) if half_turn else m
 
 
+# Fassung 1 nennt nur den Bildradius. Die Linsenkurve dazu gehört zum Linsentyp: r(θ) ~ c1·θ + c2·θ² + c3·θ³ + c4·θ⁴,
+# θ in Grad (Werte aus telemetry-parser). 33 = 360-Objektiv der ONE R.
+_CURVES = {33: (0.024134, -7.4557e-05, 2.0846e-06, -1.4576e-08), 27: (0.023693, -5.9584e-05, 1.8402e-06, -1.4809e-08),
+           38: (0.024336, -7.55532e-05, 2.13171e-06, -1.5040305e-08), 39: (0.0236785, -5.894477e-05, 1.810191e-06, -1.4521993e-08),
+           40: (0.0259398, -7.3377467e-05, 2.2925e-06, -1.7776969e-08), 41: (0.02413266, -7.451592e-05, 2.0839511e-06, -1.4573211e-08),
+           43: (0.02586, -8.1e-05, 2.41e-06, -1.819e-08)}
+_CURVES[19] = _CURVES[33]
 HALF_FIELD = {**{t: 100.0 for t in (19, 33, 38, 40, 41, 44, 70, 71)}}  # Grad je Linsentyp, sonst 95
 
 
-def parse_offset(text: str) -> list[Lens]:
-    """Die Linsenvermessung lesen. Es gibt sie in mehreren Fassungen, erkennbar an der letzten Zahl."""
+def parse_offset(text: str, window: list | None = None) -> list[Lens]:
+    """Die Linsenvermessung lesen. Es gibt sie in mehreren Fassungen, erkennbar an der letzten Zahl.
+    window: Das Video ist nur die Mitte des Vermessungsbildes (ONE R: 2880 von 3040 Bildpunkten)."""
     try:
         num = [float(t) for t in text.strip().split("_")]
         n, version = int(num[0]), int(num[-1]) >> 16
@@ -194,15 +208,24 @@ def parse_offset(text: str) -> list[Lens]:
         else:
             radius, cx, cy, yaw, pitch, roll = t[:6]
             pos, k, (w, h, kind) = (t[6:9], t[9:13], t[13:]) if version == 2 else \
-                ([0, 0, 0], [1, 0, 0, 0], (num[-3], num[-2], int(num[-1]) & 0xFF))
+                ([0, 0, 0], None, (num[-3], num[-2], int(num[-1]) & 0xFF))
+            if k is None:  # unbekannter Typ: gleichmäßig über den Winkel
+                k = [c * np.degrees(1) ** (j + 1) for j, c in enumerate(_CURVES.get(int(kind), (1, 0, 0, 0)))]
         limit = np.radians(HALF_FIELD.get(int(kind), 95.0))
         shape = dict(centre=(cx - i * w / n, cy), width=w / n, height=h, limit=float(limit),
                      rot=base @ _vendor(yaw, pitch, roll, n == 2 and i == 0).T, pos=np.array(pos, float))
         if version == 3:
             lenses.append(Lens("mei", (fx, fy), xi=xi, k=tuple(k), **shape))
-        else:  # radius = Bildradius am Rand des Blickfelds; Fassung 1 ohne Kurve: gleichmäßig über den Winkel
+        else:  # radius = Bildradius am Rand des Blickfelds
             f = radius / sum(c * limit ** (j + 1) for j, c in enumerate(k))
             lenses.append(Lens("poly", (f, f), k=tuple(f * c for c in k), **shape))
+    for lens in lenses:
+        if window and abs(lens.width * window[1] - lens.height * window[0]) < 1:
+            src, dst, k = np.array(window[:2]), np.array(window[2:4]), window[0] / lens.width
+            lens.centre = tuple(k * (np.array(lens.centre) + 0.5) - 0.5 - (src - dst) / 2 - np.array(window[4:6]))
+            lens.focal, lens.width, lens.height = tuple(k * f for f in lens.focal), float(dst[0]), float(dst[1])
+            if lens.kind == "poly":
+                lens.k = tuple(k * c for c in lens.k)
     origin = lenses[0].pos.copy()  # Rig = Linse 0
     for lens in lenses:
         lens.pos = lens.pos - origin
@@ -284,6 +307,14 @@ def view_map(lenses, which: int, yaw: float, pitch: float, size: int, width: int
     x, y = np.meshgrid(c, c)
     d = np.stack([x, y, np.ones_like(x)], axis=-1) @ view_rotation(yaw, pitch).T
     return _to_map(lenses, d, width, height, which)
+
+
+def circle(lens: Lens, size: int) -> np.ndarray:
+    """Der runde Bildbereich einer Linse als Maske size x size, knapp innerhalb des Randes."""
+    edge = np.array([[np.sin(lens.limit * 0.97), 0, np.cos(lens.limit * 0.97)], [0, 0, 1]]) @ lens.rot.T
+    u, v, _ = lens.project(edge, size)
+    y, x = np.mgrid[0:size, 0:size] + 0.5
+    return np.hypot(x - u[1], y - v[1]) < np.hypot(u[0] - u[1], v[0] - v[1])
 
 
 def pano_map(lenses, out_width: int, width: int, height: int):

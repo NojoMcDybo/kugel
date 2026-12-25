@@ -368,6 +368,15 @@ class Handler(BaseHTTPRequestHandler):
                     p.data["preset"] = body["stufe"]
                     p.save()
                 return self._json({"ok": True})
+            if parts[1] == "abschnitt":
+                if runner.current is p:
+                    return self._json({"fehler": "Der Abschnitt lässt sich während der Berechnung nicht ändern."}, 409)
+                try:
+                    pl.set_section(p, float(body.get("von")), float(body.get("bis")))
+                except (ValueError, TypeError) as e:
+                    return self._json({"fehler": str(e)}, 400)
+                p.save()
+                return self._json({"abschnitt": p.data["abschnitt"]})
             if parts[1] == "umbenennen":
                 name = str(body.get("name", "")).strip()[:80]
                 if name:

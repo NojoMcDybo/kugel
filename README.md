@@ -30,7 +30,7 @@ Ein eigenes Fenster öffnet sich (Edge im App-Modus). Schließt du das Fenster, 
 1. **Video hinzufügen**: Kugel erkennt selbst, ob es ein 360°-Video (2:1) oder ein normales Video ist.
    - 360°: die Rohdatei der Kamera (`VID_…_00_….insv`) direkt nehmen; die zweite Linse (`_10_`) findet Kugel selbst.
      Dafür die Insta360 auf Speicher stellen (Einstellungen → Allgemein → USB-Modus → U-Disk). Kugel kopiert die
-     Aufnahme auf den PC. Ein fertiges 2:1-Video aus Insta360 Studio (MP4) geht auch.
+     Aufnahme auf den PC. Wer die Kamera trägt, wird automatisch ausgeblendet. Ein fertiges 2:1-Video aus Insta360 Studio (MP4) geht auch.
    - Handy: beliebiges Video, quer oder hochkant. iPhone-HDR wird automatisch auf normale Farben umgerechnet.
    - Vom iPhone über die Notch geschickte Videos (Teilen › Notch oder LocalSend) erscheinen links unter
      „Vom iPhone über die Notch“ und lassen sich mit einem Klick übernehmen.
@@ -39,9 +39,10 @@ Ein eigenes Fenster öffnet sich (Edge im App-Modus). Schließt du das Fenster, 
    **Oder live vom Handy aufnehmen** (siehe unten).
 2. **Qualität wählen**: Schnell, Ausgewogen oder Gründlich. Unter jeder Stufe steht, wie lange sie voraussichtlich dauert. Die Schätzung lernt aus jedem Lauf.
 3. **Splat bauen**: Kugel arbeitet fünf Schritte ab. In der Leiste unten siehst du den Fortschritt, und mit einem Klick auf einen Schritt siehst du sein Ergebnis.
-   - **Video**: prüft das Format.
+   - **Video**: prüft das Format. Hier wählst du auch den **Abschnitt**: Bei Videos über einer Minute nimmt Kugel erst einmal
+     30 Sekunden. Rahmen im Filmstreifen ziehen verschiebt ihn, die Ränder ziehen macht ihn kürzer oder länger.
    - **Bilder**: nimmt aus jedem Zeitabschnitt das schärfste Bild.
-   - **Ansichten**: zerlegt jedes 360°-Bild in sechs normale Kamerabilder.
+   - **Ansichten**: zerlegt jedes 360°-Bild in sechs normale Kamerabilder. Dunkle Stellen bist du selbst, sie zählen nicht mit.
    - **Kamerapositionen**: COLMAP berechnet, wo die Kamera stand. Ist die Aufnahme in Stücke zerfallen, stehen sie hier mit
      ihrer Zeit im Video. „Eigene Aufnahme“ macht aus einem Stück eine neue Aufnahme, bei der nur noch das Training fehlt.
    - **Splat**: Brush trainiert auf der Grafikkarte. Die Zwischenstände erscheinen live.
@@ -91,6 +92,7 @@ Läuft die Notch, zeigt sie außerdem:
 ## Tipps für die Aufnahme
 
 - Langsam gehen, Kamera auf Kopfhöhe am Stab und möglichst ruhig halten.
+- Kamera am langen Stab über dem Kopf statt vor der Brust: Vor der Brust verdeckt der eigene Körper fast die Hälfte der Rundumsicht.
 - Gleichmäßiges Licht, keine Bewegung im Bild (Personen, Tiere, Vorhänge im Wind).
 - Einen Raum ein- bis zweimal umrunden, dabei auch nah an Ecken vorbeigehen.
 
@@ -128,10 +130,12 @@ Python 3.14 mit numpy. Kugel braucht numpy für die Rohdateien der Insta360 (`in
 | `Kugel starten.cmd` | Startet Kugel ohne Konsolenfenster |
 | `kugel_app.py` | Startet den lokalen Server und das Fenster und beantwortet die Anfragen der Oberfläche |
 | `pipeline.py` | Die fünf Schritte, Qualitätsstufen, Zeitschätzung und Zwischenspeicher |
+| `insv.py` | Liest die Rohdateien der Insta360 samt Vermessung der Linsen |
+| `maske.py` | Findet, wer die Kamera trägt, und blendet die Person aus |
 | `tools.py` | Findet ffmpeg, COLMAP, Brush (und openssl für die direkte Handy-Verbindung) |
 | `capture.py` | Live-Aufnahme: nimmt Bilder an (aus dem Fenster oder vom iPhone), Handy-Server im WLAN mit eigenem Zertifikat |
 | `notch.py` | Anbindung an die Notch: Fortschritt als Live Activity, Ablage, Videos aus dem Empfangsordner |
-| `kugel_cli.py` | Dasselbe ohne Oberfläche: `python kugel_cli.py video.mp4 --stufe schnell` |
+| `kugel_cli.py` | Dasselbe ohne Oberfläche: `python kugel_cli.py video.mp4 --stufe schnell --abschnitt 14-38` |
 | `demo_scene.py` | Rendert den Beispielraum samt echter Kamerafahrt: 360° (`beispielraum.mp4`) oder mit `--flach` als Handyvideo (`handyvideo.mp4`) |
 | `genauigkeit.py` | Vergleicht die berechneten Kamerapositionen mit der echten Fahrt des Beispielraums |
 | `test_pipeline.py` | Schnelle Tests: `.venv\Scripts\python -m unittest test_pipeline -v` |
@@ -142,11 +146,12 @@ Python 3.14 mit numpy. Kugel braucht numpy für die Rohdateien der Insta360 (`in
 
 ## Grenzen dieses Prototyps
 
-- Getestet mit dem künstlichen Beispielraum und einer echten Handyaufnahme eines Zimmers. Aufnahmen mit der ONE RS und
-  die Handyseite in Safari auf einem echten iPhone stehen noch aus.
+- Getestet mit dem künstlichen Beispielraum, einer echten Handyaufnahme eines Zimmers und einer echten Rohdatei der Insta360
+  (Waldweg). Die Handyseite in Safari auf einem echten iPhone steht noch aus.
 - Handyvideos zerfallen an glatten Wänden und bei schnellen Schwenks in Stücke. Verbinden lassen sie sich nachträglich nicht,
   weil an der Bruchstelle nichts zum Wiedererkennen im Bild ist. Auch mehr Bilder und feinere Merkmale halfen dort nicht.
-- Statische Szenen, also Phase 1. Bewegte Personen verschmieren. Masken und 4D kommen später.
+- Statische Szenen, also Phase 1. Ausgeblendet wird nur, wer die Kamera trägt, und nur bei Rohdateien der Insta360. Andere
+  Personen verschmieren; am besten einen Abschnitt ohne sie wählen. 4D kommt später.
 - Die Kamerapositionen brauchen auf dem Prozessor einige Minuten. Mit dem Mac mini oder einer NVIDIA-Karte ginge das schneller.
 
 ## Lizenz

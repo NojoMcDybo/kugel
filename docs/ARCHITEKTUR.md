@@ -31,6 +31,7 @@ flowchart LR
 | `pipeline.py`, `Runner` | Arbeitet die Schritte ab, liest den Fortschritt aus den Programmen und schätzt die Restzeit | Es läuft immer nur eine Berechnung, damit sich COLMAP und Brush nicht gegenseitig bremsen |
 | Schlüssel je Schritt | Jeder Schritt merkt sich die Einstellungen, von denen er abhängt | Bei einer neuen Qualitätsstufe rechnet Kugel nur neu, was sich wirklich ändert |
 | `_leistung.json` | Gemessene Geschwindigkeit je Schritt (gleitender Mittelwert) | Die Zeitschätzung passt sich dem PC an |
+| `maske.py` | Findet, wer die Kamera trägt, und blendet die Person aus | Der eigene Körper geht mit der Kamera mit und führt COLMAP sonst in die Irre |
 | `insv.py` | Rohdateien der Insta360: Anhang mit der Linsenvermessung lesen, beide Dateien finden, Karten für ffmpeg `remap` rechnen | Kein Insta360 Studio nötig, keine Naht im Bild |
 | `web/app.js` | Liste, Schrittleiste, Qualitätswahl, Ansicht je Schritt | Zeichnet nur, was sich geändert hat |
 | `web/viewer.js` | 3D-Ansicht: Punktwolke (three.js) und Splat (Spark), Startansicht, Kamerafahrt, Regler „Sauber ↔ Nebel“ | Spark läuft mit WebGL2 auch auf AMD-Karten |
@@ -51,8 +52,35 @@ Kanten, und die stören Kamerapositionen und Splat. Kugel lässt diesen Schritt 
 
 `demo_scene.py --insv` erzeugt eine künstliche Aufnahme dieser Art samt Anhang und wahrer Kamerafahrt.
 Damit gemessen: 216 von 216 Ansichten verortet, 6,6 cm mittlerer Fehler auf 12,3 m Weg, so genau wie beim fertigen 360°-Video.
-**Noch nicht mit einer echten Datei der ONE RS geprüft.** Unsicher ist vor allem, ob die Drehung der Linsen in der Vermessung
-so gemeint ist, wie `insv.py` sie liest. Erkennungszeichen wäre ein schiefes Übersichtsbild oder ein Bruch zwischen vorne und hinten.
+
+Mit einer echten Aufnahme (Waldweg, Kamera vor der Brust) kam dazu:
+
+- **Ausschnitt statt Verkleinerung:** Die Vermessung gilt für 3040 Bildpunkte je Linse, das Video hat 2880. Es ist ein Ausschnitt
+  aus der Mitte (Feld 27 im Anhang), nicht das verkleinerte Bild. Geprüft an der Naht: Als Ausschnitt gelesen passen vorne und
+  hinten auf unter ein halbes Grad zusammen, verkleinert gelesen gar nicht.
+- **Linsenkurve:** Ältere Dateien (Vermessung Fassung 1) nennen nur einen Linsentyp. Die Kurven dazu stehen in `insv._CURVES`.
+- **Lage der Linsen:** Fassung 1 nennt den Abstand der Linsen nicht. COLMAP findet ihn dann selbst.
+
+### Wer die Kamera trägt (`maske.py`)
+
+Der eigene Körper ist in jedem Bild an derselben Stelle. COLMAP hält ihn sonst für einen Teil der Welt, der stillsteht. Auf dem
+Waldweg sprang der Kameraweg dadurch wild umher, obwohl alle 216 Ansichten als „verortet“ galten; mit Maske ist er glatt.
+
+1. Was sich über alle Bilder kaum ändert, während der Rest vorbeizieht, gehört zum Körper (gemessen auf 120 Punkten Bildhöhe,
+   damit wackelnder Stoff nicht wie Umgebung aussieht).
+2. Von dort lernt Kugel die Farben der Kleidung und findet damit auch Arme, die nur manchmal im Bild sind.
+3. Steht die Kamera still oder ist niemand im Bild, wird nichts ausgeblendet.
+
+Grenze: Kleidung in den Farben der Umgebung wird nur dort erkannt, wo sie stillhält. Andere Personen werden nicht erkannt; dafür
+gibt es die Wahl des Abschnitts.
+
+Brush sucht die Maske zu `X/v0/f0001.jpg` unter `X/masks/f0001.png` und ignoriert falsch abgelegte Masken **ohne Hinweis**.
+`training_folder` legt sie richtig hin. Prüfen lässt sich das, indem man die ausgeblendeten Stellen pink übermalt: Im Splat darf
+kein Pink auftauchen.
+
+### Verortet heißt nicht richtig verortet
+
+`path_spikes` zählt Aufnahmeorte, die aus dem Weg herausspringen, und zeigt sie bei den Kamerapositionen an.
 
 ## Handyvideos und Live-Aufnahme
 
@@ -133,6 +161,10 @@ Beim Beispielraum lagen die berechneten Positionen im Mittel 6 cm neben der echt
 | `projekt.json` | Name, Video, Qualitätsstufe, Stand und Ergebnis jedes Schritts |
 | `titelbild.jpg` | Mittleres Bild des Videos |
 | `bilder\`, `vorschau\` | Ausgewählte 360°-Bilder in voller Größe und als kleine Vorschau, dazu `auswahl.json` mit der Schärfe |
+| `streifen.jpg` | Filmstreifen zum Auswählen des Abschnitts |
+| `quelle\` | Die beiden Rohdateien, wenn sie von der Kamera kopiert wurden |
+| `masken\v0 …\` | Schwarz = ausgeblendet. Nur bei Rohdateien der Insta360 und nur, wenn jemand gefunden wurde |
+| `training\` | Nur während des Trainings: Verknüpfungen auf Bilder und Masken in der Anordnung, die Brush braucht |
 | `colmap\images\v0 … v8\` | Die Ansichten je Blickrichtung |
 | `colmap\sparse\0\` | Kamerapositionen und Punkte (COLMAP-Format, das Brush direkt liest) |
 | `stuecke\1`, `stuecke\2` … | Kamerapositionen der anderen Stücke, falls eine Handyaufnahme zerfallen ist |
