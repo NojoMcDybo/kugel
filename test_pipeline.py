@@ -2,6 +2,7 @@
 import json
 import math
 import shutil
+import sqlite3
 import struct
 import tempfile
 import threading
@@ -9,9 +10,11 @@ import unittest
 import urllib.request
 import zlib
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
+import abgleich
 import insv
 import maske
 import pipeline as pl
@@ -85,12 +88,12 @@ class ProjectTest(unittest.TestCase):
         self.assertIn("Unterbrochen", again.step("bilder")["detail"])
 
     def test_camera_time_grows_with_pairs(self):
-        # gemessen: 72 Handybilder 43 s, 120 Handybilder 69 s, 216 Ansichten (360°, Schnell) 225 bis 348 s
+        # gemessen: 72 Handybilder 43 s, 120 Handybilder 69 s; 360°: 216 Ansichten 62 bis etwa 200 s, 432 Ansichten 191 s
         def sec(preset, kind, n):
             p = {**pl.effective(pl.PRESETS[preset], kind), "bilder": n}
             return pl.units("kamera", p, None) * pl.RATE_DEFAULTS["kamera"]
         for got, low, high in ((sec("ausgewogen", "flach", 72), 30, 90), (sec("ausgewogen", "flach", 120), 50, 140),
-                               (sec("schnell", "insv", 36), 200, 350)):
+                               (sec("schnell", "insv", 36), 60, 200), (sec("ausgewogen", "insv", 72), 150, 260)):
             self.assertTrue(low < got < high, got)
 
     def test_old_rates_are_dropped_when_units_change(self):
@@ -449,6 +452,94 @@ class PathTest(unittest.TestCase):
         loop = np.stack([3 * np.cos(t), 0.1 * np.sin(5 * t), 2 * np.sin(t)], 1).tolist()  # gerade gehalten: bleibt so
         self.assertLess(math.degrees(math.acos(-pl.level([0, -1, 0], loop)[1])), 2)
         self.assertEqual(pl.level([0, -1, 0], [[1, 1, 1]] * 20), [0, -1, 0])  # Kamera stand still
+
+
+class MatchTest(unittest.TestCase):
+    """abgleich.py: Ersatz für COLMAPs sequential_matcher."""
+
+    @staticmethod
+    def features(n, seed):
+        d = np.abs(np.random.default_rng(seed).normal(size=(n, 128)))
+        return np.round(512 * d / np.linalg.norm(d, axis=1, keepdims=True)).clip(0, 255).astype(np.uint8)
+
+    def test_pairs_like_colmap(self):
+        names = {10 * k + n: f"v{k}/f{n:04d}.jpg" for k in (0, 1) for n in range(1, 7)}
+        got = abgleich.pairs(names, 3)  # Abstände 1, 2, 4
+        self.assertEqual(len(got), len(set(got)))
+        self.assertTrue(all(a < b for a, b in got))
+        steps = {abs(a % 10 - b % 10) for a, b in got}
+        self.assertEqual(steps, {0, 1, 2, 4})
+        self.assertEqual(len(got), 6 * 1 + (5 + 4 + 2) * 4)
+
+    def test_match_finds_the_same_points_only(self):
+        a = self.features(700, 1)
+        order = np.random.default_rng(2).permutation(300)
+        b = np.concatenate([a[order], self.features(400, 3)])  # 300 gemeinsame in anderer Reihenfolge, 400 fremde
+        m = abgleich.match(abgleich._unit(a), abgleich._unit(b))
+        self.assertEqual({tuple(x) for x in m}, {(int(o), i) for i, o in enumerate(order)})
+        self.assertEqual(len(abgleich.match(abgleich._unit(a[:1]), abgleich._unit(b))), 0)
+
+    def test_run_writes_matches_and_skips_strangers(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "database.db"
+            db = sqlite3.connect(path)
+            db.executescript("create table images (image_id integer, name text);"
+                             "create table keypoints (image_id integer, rows integer, cols integer, data blob);"
+                             "create table descriptors (image_id integer, type integer, rows integer, cols integer, data blob);"
+                             "create table matches (pair_id integer, rows integer, cols integer, data blob);"
+                             "create table two_view_geometries (pair_id integer);")
+            same = self.features(80, 1)
+            for i, f in ((1, same), (2, same[::-1]), (3, self.features(80, 2)), (4, same[:0])):
+                db.execute("insert into images values (?, ?)", (i, f"v0/f{i:04d}.jpg"))
+                k = np.ones((len(f), 6), np.float32)
+                db.execute("insert into keypoints values (?, ?, 6, ?)", (i, len(f), k.tobytes()))
+                db.execute("insert into descriptors values (?, 1, ?, 128, ?)", (i, len(f), f.tobytes()))
+            db.commit()
+            seen = []
+            out = abgleich.run(str(path), 2, lambda done, total: seen.append((done, total)))
+            rows = db.execute("select pair_id, rows, cols, data from matches").fetchall()
+            db.close()
+            self.assertEqual(out, {"paare": 3, "verglichen": 1, "mit_treffern": 1})
+            self.assertEqual(rows[0][:3], (abgleich.MAX_ID + 2, 80, 2))
+            m = np.frombuffer(rows[0][3], np.uint32).reshape(-1, 2)
+            self.assertTrue((m[:, 0] + m[:, 1] == 79).all())
+            self.assertEqual(seen[-1], (1, 1))
+
+
+class MatcherChoiceTest(unittest.TestCase):
+    """Welche Programme laufen: 360° mit eigenem Vergleich, COLMAPs Vergleich nur als Rückfall und beim Handy."""
+
+    def commands(self, flat, broken=""):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "v.mp4").write_bytes(b"x")
+            p, r = pl.Project.create(root, root / "v.mp4"), pl.Runner(root / "_l.json")
+            views = [{"yaw": 0, "pitch": 0}] if flat else [{"yaw": y, "pitch": 0} for y in (0, 180)]
+            p.update("ansichten", status="done", result={"views": views, "size": 640, "count": 8, "flach": flat, "width": 640, "height": 360})
+            (p.dir / "colmap").mkdir()
+            ran = []
+
+            def fake(cmd, *a, **k):
+                name = "abgleich" if "abgleich.py" in cmd[1] else cmd[1]
+                ran.append(name)
+                return 1 if name == broken else 0
+            r._exec = fake
+            preset = pl.effective(pl.PRESETS["schnell"], "flach" if flat else "360")
+            with mock.patch.object(pl.tools, "tool", lambda name: name), self.assertRaises(pl.StepError):  # ohne Ergebnis
+                r._kamera(p, preset, "kamera")
+            return ran
+
+    def test_360_uses_own_matcher(self):
+        ran = self.commands(False)
+        self.assertEqual(ran[2:4], ["abgleich", "geometric_verifier"])
+        self.assertNotIn("sequential_matcher", ran)
+
+    def test_falls_back_to_colmap(self):
+        self.assertEqual(self.commands(False, "abgleich")[2:4], ["abgleich", "sequential_matcher"])
+        self.assertEqual(self.commands(False, "geometric_verifier")[2:5], ["abgleich", "geometric_verifier", "sequential_matcher"])
+
+    def test_phone_keeps_colmap(self):
+        self.assertEqual(self.commands(True)[:2], ["feature_extractor", "sequential_matcher"])
 
 
 class TrainingFolderTest(unittest.TestCase):

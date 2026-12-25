@@ -32,9 +32,10 @@ flowchart LR
 | Schlüssel je Schritt | Jeder Schritt merkt sich die Einstellungen, von denen er abhängt | Bei einer neuen Qualitätsstufe rechnet Kugel nur neu, was sich wirklich ändert |
 | `_leistung.json` | Gemessene Geschwindigkeit je Schritt (gleitender Mittelwert) | Die Zeitschätzung passt sich dem PC an |
 | `maske.py` | Findet, wer die Kamera trägt, und blendet die Person aus | Der eigene Körper geht mit der Kamera mit und führt COLMAP sonst in die Irre |
+| `abgleich.py` | Findet gleiche Stellen in den Ansichten einer 360°-Aufnahme | COLMAPs eigener Vergleich braucht dafür ohne NVIDIA-Karte die meiste Zeit des ganzen Laufs |
 | `insv.py` | Rohdateien der Insta360: Anhang mit der Linsenvermessung lesen, beide Dateien finden, Karten für ffmpeg `remap` rechnen | Kein Insta360 Studio nötig, keine Naht im Bild |
 | `web/app.js` | Liste, Schrittleiste, Qualitätswahl, Ansicht je Schritt | Zeichnet nur, was sich geändert hat |
-| `web/viewer.js` | 3D-Ansicht: Punktwolke (three.js) und Splat (Spark), Startansicht, Kamerafahrt, Regler „Sauber ↔ Nebel“ | Spark läuft mit WebGL2 auch auf AMD-Karten |
+| `web/viewer.js` | 3D-Ansicht: Punktwolke (three.js) und Splat (Spark), Startansicht, Kamerafahrt, Fliegen mit WASD und Maus, Regler „Sauber ↔ Nebel“ | Spark läuft mit WebGL2 auch auf AMD-Karten |
 
 ## Rohdateien der Insta360 (.insv)
 
@@ -153,6 +154,30 @@ COLMAP rechnet mit normalen Kamerabildern. Deshalb zerlegt Kugel jedes 360°-Bil
 Diese Ansichten gehören fest zusammen: Sie sind im selben Augenblick am selben Ort entstanden. Kugel sagt das COLMAP als sogenanntes **Rig**.
 Dadurch findet COLMAP nur eine Position je 360°-Bild statt sechs voneinander unabhängige, was die Berechnung stabiler und genauer macht.
 Beim Beispielraum lagen die berechneten Positionen im Mittel 6 cm neben der echten Fahrt, auf einem Weg von 12,5 m.
+
+## Schneller zuordnen
+
+Um den Weg der Kamera zu finden, sucht COLMAP gleiche Stellen in je zwei Bildern. Beim Waldweg waren das 14.364 Paare und
+14,5 von 17 Minuten. Davon führten nur 2.165 Paare zu einem Ergebnis, denn die meisten Ansichten schauen in verschiedene
+Richtungen. `abgleich.py` macht dasselbe in drei Schritten:
+
+1. **Vortest:** Von jeder Ansicht zählen nur die 600 größten Merkmale. Finden zwei Ansichten so keine 4 gemeinsamen Stellen,
+   fällt das Paar weg. Das dauert wenige Sekunden, lässt ein Viertel der Paare übrig und kostet 0,2 % der Treffer.
+2. **Voller Vergleich** der übrigen Paare nach COLMAPs eigener Regel, als große Matrixrechnung in numpy.
+3. **Geometrie prüfen** mit COLMAPs `geometric_verifier`, mit höchstens 2.000 statt 10.000 Versuchen je Paar. Das hilft
+   bei sich wiederholenden Mustern, wo viele falsche Paare sonst bis zur Grenze durchgerechnet werden.
+
+Das Ergebnis ist gleich gut: Der Weg im Wald weicht um 0,003 % seiner Länge vom alten ab, im Beispielraum liegt der Fehler zur
+wahren Fahrt bei 7,1 cm vorher und nachher. Scheitert der eigene Vergleich, nimmt Kugel den von COLMAP. Handyvideos nutzen
+weiter COLMAPs Vergleich: Dort sind es wenige Paare und unter einer Minute.
+
+## Frei fliegen
+
+Die Maus fängt der Browser ein (Pointer Lock), Esc gibt sie frei und beendet das Fliegen. Lehnt der Browser das ab, dreht
+Ziehen mit gedrückter Taste. W, A, S und D bewegen waagerecht, unabhängig von der Neigung des Blicks, sonst taucht man beim
+Blick nach unten in den Boden. Ist die Aufnahme ein Weg und kein Raum, folgt die Höhe der Steigung des Kamerawegs: Der
+Waldweg steigt um mehr als die halbe Augenhöhe. COLMAP kennt keine Meter, deshalb richtet sich das Tempo nach der Größe des gut
+gesehenen Bereichs.
 
 ## Fortschritt und Laden
 

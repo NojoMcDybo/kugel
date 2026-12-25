@@ -48,6 +48,9 @@ Ein eigenes Fenster öffnet sich (Edge im App-Modus). Schließt du das Fenster, 
    - **Splat**: Brush trainiert auf der Grafikkarte. Die Zwischenstände erscheinen live.
 4. **Ansehen**:
    - Maus ziehen dreht die Ansicht, mit der rechten Maustaste ziehen verschiebt sie, das Mausrad zoomt.
+   - **Fliegen**: W, A, S oder D drücken (oder den Knopf „Fliegen“), dann mit der Maus umsehen. E und Q gehen hoch und
+     runter, Shift ist schneller, das Mausrad stellt das Tempo ein, Esc beendet. W, A, S und D halten deine Höhe, auch wenn
+     du nach unten schaust; bei einem Weg folgen sie der Steigung. Am schärfsten ist es dort, wo die Kamera war.
    - **Kamerafahrt** fliegt den Weg der Kamera nach. Beim Handyvideo schaut sie dabei dorthin, wohin das Handy geschaut hat.
    - **Startansicht** stellt dich beim Handyvideo an den echten Aufnahmeort, an dem am meisten vom Raum im Bild war.
    - **Sauber ↔ Nebel**: links verschwinden die Schlieren um den Raum, in der Mitte ist alles wie trainiert, rechts werden
@@ -104,7 +107,7 @@ Beispielraum, 15 Sekunden Video, Stufe „Schnell“:
 |---|---|---|
 | Bilder | 2 s | 36 von 108 Bildern ausgewählt |
 | Ansichten | 2 s | 216 Ansichten |
-| Kamerapositionen | 4,7 min | 216 von 216 verortet, mittlerer Fehler 6 cm |
+| Kamerapositionen | 2,4 min | 216 von 216 verortet, mittlerer Fehler 6 cm |
 | Splat | 54 s | 102.631 Splats, 24 MB |
 
 Echter Waldweg aus der Rohdatei der Insta360, 24 Sekunden, Kamera vor der Brust, Stufe „Ausgewogen“:
@@ -113,10 +116,11 @@ Echter Waldweg aus der Rohdatei der Insta360, 24 Sekunden, Kamera vor der Brust,
 |---|---|---|
 | Bilder | 13 s | 72 von 216 Bildern ausgewählt |
 | Ansichten | 30 s | 432 Ansichten, 45 % der Linsenbilder ausgeblendet (die Person selbst) |
-| Kamerapositionen | 17 min | 432 von 432 verortet, keine Sprünge im Weg |
+| Kamerapositionen | 3,2 min | 432 von 432 verortet, keine Sprünge im Weg |
 | Splat | 8 min | 1.000.000 Splats, 236 MB (ohne Obergrenze 2,5 Millionen und 595 MB, sichtbar nicht besser) |
 
-Die meiste Zeit kostet das Zuordnen der Bilder in COLMAP. Das läuft ohne NVIDIA nur auf dem Prozessor.
+Das Zuordnen der Ansichten macht Kugel bei 360°-Aufnahmen selbst (`abgleich.py`), weil COLMAP dafür ohne NVIDIA-Karte sehr
+lange braucht: Der Waldweg dauerte damit 17 statt 3 Minuten, bei gleichem Ergebnis.
 
 ## Werkzeuge
 
@@ -141,6 +145,7 @@ Python 3.14 mit numpy. Kugel braucht numpy für die Rohdateien der Insta360 (`in
 | `pipeline.py` | Die fünf Schritte, Qualitätsstufen, Zeitschätzung und Zwischenspeicher |
 | `insv.py` | Liest die Rohdateien der Insta360 samt Vermessung der Linsen |
 | `maske.py` | Findet, wer die Kamera trägt, und blendet die Person aus |
+| `abgleich.py` | Ordnet die Ansichten einander zu, etwa zehnmal so schnell wie COLMAP ohne NVIDIA-Karte |
 | `tools.py` | Findet ffmpeg, COLMAP, Brush (und openssl für die direkte Handy-Verbindung) |
 | `capture.py` | Live-Aufnahme: nimmt Bilder an (aus dem Fenster oder vom iPhone), Handy-Server im WLAN mit eigenem Zertifikat |
 | `notch.py` | Anbindung an die Notch: Fortschritt als Live Activity, Ablage, Videos aus dem Empfangsordner |

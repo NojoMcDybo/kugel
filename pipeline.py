@@ -25,6 +25,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -66,6 +67,9 @@ for _k, _v in _FLACH.items():
 _INSV6 = [(y, 0) for y in (0, 50, 130, 180, 230, 310)]
 _INSV = {"schnell": _INSV6, "ausgewogen": _INSV6, "gruendlich": _INSV6 + [(0, 50), (0, -50), (180, 50), (180, -50)]}
 DEFAULT_PRESET = "ausgewogen"
+# So oft probiert COLMAP je Bildpaar, eine gemeinsame Geometrie zu finden (sonst 10.000 Mal). Gute Paare brauchen nur
+# wenige Versuche. Falsche, etwa bei sich wiederholenden Mustern, laufen immer bis zur Grenze und kosten dann Minuten.
+TRIALS = 2000
 MIN_PIECE = 8  # kleinere Bruchstücke einer Aufnahme lohnen keinen eigenen Splat
 
 
@@ -86,8 +90,8 @@ def effective(preset: dict, kind: str) -> dict:
     return {**preset, **preset["flach"], "views": [(0, 0)], "aspect": 9 / 16, "mapper": "inkrementell"}
 
 # Startwerte für die Zeitschätzung (Sekunden je Einheit), werden nach jedem Lauf durch Messwerte ersetzt
-RATE_DEFAULTS = {"bilder": 0.07, "ansichten": 0.005, "kamera": 3.2, "training": 0.012}
-RATE_VERSION = 2  # hochzählen, wenn sich eine Einheit in units() ändert: Dann gelten gemerkte Messwerte nicht mehr
+RATE_DEFAULTS = {"bilder": 0.07, "ansichten": 0.005, "kamera": 1.0, "training": 0.012}
+RATE_VERSION = 3  # hochzählen, wenn sich eine Einheit in units() ändert: Dann gelten gemerkte Messwerte nicht mehr
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -128,9 +132,12 @@ def units(step: str, preset: dict, info: dict | None, done: dict | None = None) 
     if step == "ansichten":
         return n * len(preset["views"]) * mpx * 4
     if step == "kamera":
-        # Die Zeit steckt im Vergleichen der Bildpaare: jedes Bild mit allen Ansichten der nächsten Bilder,
-        # und je Paar jedes Merkmal mit jedem
-        return n * len(preset["views"]) ** 2 * preset["overlap"] * (preset["features"] / 4096) ** 2 / 100
+        # Ungefähr Sekunden. 360°: Der Vortest in abgleich.py lässt je Ansicht nur die paar Nachbarn übrig, die dasselbe
+        # zeigen, also wächst alles mit der Zahl der Ansichten.
+        if preset.get("mapper") != "inkrementell":
+            return 0.5 * n * len(preset["views"])
+        # Handy: COLMAP vergleicht jedes Bild mit den nächsten, und je Paar jedes Merkmal mit jedem
+        return 0.022 * n * preset["overlap"] * (preset["features"] / 4096) ** 2
     return preset["steps"] * max(0.25, mpx / 0.41)  # Trainingsschritte, normiert auf 640 × 640
 
 
@@ -805,12 +812,15 @@ class Runner:
         if av.get("maske"):
             cpu += ["--ImageReader.mask_path", str(project.dir / "masken")]
 
-        # 4a Merkmale (SIFT) — 0 bis 45 %
+        # Anteile an der Zeit: bis wohin Merkmale, Zuordnung reichen (gemessen am Waldweg und an Handyvideos)
+        part = (0.08, 0.85) if flat else (0.22, 0.68)
+
+        # 4a Merkmale (SIFT)
         def on_feat(line: str):
             m = re.search(r"Processed file \[(\d+)/(\d+)\]", line) or re.search(r"\[(\d+)/(\d+)\]", line)
             if m:
                 i, n = int(m.group(1)), int(m.group(2))
-                self._progress(project, s, 0.08 * i / n, f"Merkmale finden: Bild {i} von {n}")
+                self._progress(project, s, part[0] * i / n, f"Merkmale finden: Bild {i} von {n}")
 
         code = self._exec([colmap, "feature_extractor", "--database_path", str(db), "--image_path",
                            str(root / "images"), "--ImageReader.camera_model", "PINHOLE", *cam,
@@ -822,27 +832,36 @@ class Runner:
         if not flat:
             rig = [{"cameras": [self._rig_cam(k, v) for k, v in enumerate(views)]}]
             (root / "rig.json").write_text(json.dumps(rig, indent=1), encoding="utf-8")
-            self._progress(project, s, 0.09, "Ansichten zu einem Rig verbinden")
+            self._progress(project, s, part[0], "Ansichten zu einem Rig verbinden")
             code = self._exec([colmap, "rig_configurator", "--database_path", str(db), "--rig_config_path",
                                str(root / "rig.json")], log=log)
             if code != 0:
                 raise StepError("COLMAP konnte die Ansichten nicht verbinden (rig_configurator).")
         rig_match = [] if flat else ["--SequentialMatching.expand_rig_images", "1", "--FeatureMatching.rig_verification", "1"]
 
-        # 4c Zuordnung entlang der Zeit — 46 bis 75 %
+        # 4c Zuordnung entlang der Zeit
         def on_match(line: str):
             m = re.search(r"Matching image \[(\d+)/(\d+)\]", line) or re.search(r"\[(\d+)/(\d+)\]", line)
             if m:
                 i, n = int(m.group(1)), int(m.group(2))
-                self._progress(project, s, 0.09 + 0.76 * i / n, f"Bilder einander zuordnen: {i} von {n}")
+                self._progress(project, s, part[0] + (part[1] - part[0]) * i / n, f"Bilder einander zuordnen: {i} von {n}")
 
-        code = self._exec([colmap, "sequential_matcher", "--database_path", str(db),
-                           "--FeatureMatching.use_gpu", "0", "--SequentialMatching.overlap", str(preset["overlap"]),
-                           *rig_match], on_match, log=log)
+        code = 1
+        if not flat:  # eigener Vergleich, etwa zehnmal so schnell; COLMAP prüft danach nur noch die Geometrie
+            self._progress(project, s, part[0], "Passende Ansichten suchen")
+            code = self._exec([sys.executable, str(Path(__file__).with_name("abgleich.py")), str(db),
+                               "--overlap", str(preset["overlap"])], on_match, log=log)
+            if code == 0:
+                code = self._exec([colmap, "geometric_verifier", "--database_path", str(db),
+                                   "--rig_verification", "1", "--TwoViewGeometry.max_num_trials", str(TRIALS)], log=log)
+        if code != 0:  # Handyvideo, oder der eigene Vergleich ist gescheitert
+            code = self._exec([colmap, "sequential_matcher", "--database_path", str(db),
+                               "--FeatureMatching.use_gpu", "0", "--SequentialMatching.overlap", str(preset["overlap"]),
+                               *rig_match], on_match, log=log)
         if code != 0:
             raise StepError("COLMAP konnte die Bilder nicht zuordnen (sequential_matcher).")
 
-        # 4d Rekonstruktion — 75 bis 97 %
+        # 4d Rekonstruktion
         sparse = root / "sparse"
         sparse.mkdir()
         stage = {"i": 0}
@@ -853,7 +872,7 @@ class Runner:
             for k, word in enumerate(["rotation", "translation", "triangulat", "bundle", "retriangulat"]):
                 if word in low and k >= stage["i"]:
                     stage["i"] = k
-                    self._progress(project, s, 0.85 + 0.12 * k / len(stages), f"Rekonstruktion: {stages[k]}")
+                    self._progress(project, s, part[1] + (0.97 - part[1]) * k / len(stages), f"Rekonstruktion: {stages[k]}")
 
         global_cmd = [colmap, "global_mapper", "--database_path", str(db), "--image_path", str(root / "images"),
                       "--output_path", str(sparse), "--GlobalMapper.gp_use_gpu", "0", "--GlobalMapper.ba_ceres_use_gpu", "0"]
