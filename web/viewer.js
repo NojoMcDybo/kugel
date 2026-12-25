@@ -248,7 +248,7 @@ export class Viewer {
       return part.reduce((a, p) => a.add(p), new THREE.Vector3()).divideScalar(part.length);
     });
     const phone = !!this.dirs;
-    const curve = new THREE.CatmullRomCurve3(phone ? calm(this.path, 2) : this.path, false, "centripetal");
+    const curve = new THREE.CatmullRomCurve3(calm(this.path, phone ? 2 : 1), false, "centripetal");
     const dur = phone ? Math.min(45000, Math.max(6000, this.path.length * 300)) : Math.max(6000, curve.getLength() / 1.2 * 1000);
     this.flight = { curve, t0: performance.now(), dur, dirs: phone ? calm(this.dirs, 3) : null };
     if (phone) { this.camera.fov = this.phoneFov(); this.camera.updateProjectionMatrix(); }
@@ -279,7 +279,7 @@ export class Viewer {
         this.camera.lookAt(dir.add(this.camera.position));
       } else {
         const p = f.curve.getPointAt(Math.min(0.999, e));
-        const ahead = f.curve.getPointAt(Math.min(1, e + 0.02));
+        const ahead = f.curve.getPointAt(Math.min(1, e + 0.06)); // weit genug voraus, sonst wackelt der Blick mit jedem Schritt
         this.camera.position.copy(p);
         this.camera.lookAt(ahead.x, p.y + (ahead.y - p.y) * 0.3, ahead.z);
       }

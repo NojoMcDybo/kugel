@@ -47,15 +47,17 @@ _RING8 = [(y, 0) for y in range(0, 360, 45)]
 PRESETS = {
     "schnell": {"label": "Schnell", "bilder": 36, "views": _RING6, "size": 640, "features": 4096,
                 "steps": 4000, "overlap": 6},
-    "ausgewogen": {"label": "Ausgewogen", "bilder": 72, "views": _RING6, "size": 960, "features": 6144,
-                   "steps": 12000, "overlap": 8},
+    "ausgewogen": {"label": "Ausgewogen", "bilder": 72, "views": _RING6, "size": 960, "features": 4096,
+                   "steps": 12000, "overlap": 6},
     "gruendlich": {"label": "Gründlich", "bilder": 140, "views": _RING8 + [(0, 90)], "size": 1280,
-                   "features": 8192, "steps": 30000, "overlap": 10},
+                   "features": 4096, "steps": 30000, "overlap": 6},
 }
+# 360°: Merkmale und Überlappung bleiben in jeder Stufe gleich. Jedes Bild wird mit allen Ansichten der nächsten Bilder
+# verglichen, die Zeit wächst also mit dem Quadrat der Merkmale. 4096 lagen im Wald schon bei 0,5 Pixel Fehler.
 # Normales Video: ein Bild sieht viel weniger als ein 360-Bild, also mehr Bilder; size = lange Bildseite
 _FLACH = {"schnell": {"bilder": 60, "size": 960, "overlap": 10},
-          "ausgewogen": {"bilder": 120, "size": 1280, "overlap": 12},
-          "gruendlich": {"bilder": 220, "size": 1600, "overlap": 15}}
+          "ausgewogen": {"bilder": 120, "size": 1280, "features": 6144, "overlap": 12},
+          "gruendlich": {"bilder": 220, "size": 1600, "features": 8192, "overlap": 15}}
 for _k, _v in _FLACH.items():
     PRESETS[_k]["flach"] = _v
 # Rohdatei der Insta360: Jede Linse sieht etwa 95° weit zur Seite. Ansichten bis 50° neben der Mitte passen noch
@@ -83,7 +85,8 @@ def effective(preset: dict, kind: str) -> dict:
     return {**preset, **preset["flach"], "views": [(0, 0)], "aspect": 9 / 16, "mapper": "inkrementell"}
 
 # Startwerte für die Zeitschätzung (Sekunden je Einheit), werden nach jedem Lauf durch Messwerte ersetzt
-RATE_DEFAULTS = {"bilder": 0.07, "ansichten": 0.005, "kamera": 1.5, "training": 0.012}
+RATE_DEFAULTS = {"bilder": 0.07, "ansichten": 0.005, "kamera": 3.2, "training": 0.012}
+RATE_VERSION = 2  # hochzählen, wenn sich eine Einheit in units() ändert: Dann gelten gemerkte Messwerte nicht mehr
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -124,7 +127,9 @@ def units(step: str, preset: dict, info: dict | None, done: dict | None = None) 
     if step == "ansichten":
         return n * len(preset["views"]) * mpx * 4
     if step == "kamera":
-        return n * len(preset["views"]) * mpx * 2
+        # Die Zeit steckt im Vergleichen der Bildpaare: jedes Bild mit allen Ansichten der nächsten Bilder,
+        # und je Paar jedes Merkmal mit jedem
+        return n * len(preset["views"]) ** 2 * preset["overlap"] * (preset["features"] / 4096) ** 2 / 100
     return preset["steps"] * max(0.25, mpx / 0.41)  # Trainingsschritte, normiert auf 640 × 640
 
 
@@ -265,7 +270,10 @@ class Runner:
         self.rates = dict(RATE_DEFAULTS)
         if rates_file.exists():
             try:
-                self.rates.update(json.loads(rates_file.read_text(encoding="utf-8")))
+                known = json.loads(rates_file.read_text(encoding="utf-8"))
+                if known.pop("fassung", 1) != RATE_VERSION:
+                    known.pop("kamera", None)
+                self.rates.update(known)
             except ValueError:
                 pass
         self.current: Project | None = None
@@ -298,13 +306,15 @@ class Runner:
         """Geschätzte Sekunden je Schritt für eine Qualitätsstufe (bereits fertige Schritte zählen 0)."""
         preset = effective(PRESETS[preset_key], kind_of(project))
         info = used_info(project)
+        frames = project.step("bilder")  # die echte Bilderzahl gilt nur, wenn die Bilder dieser Stufe schon da sind
+        steps = project.data["steps"] if frames.get("key") == self._key(project, "bilder", preset) else None
         out, total = {}, 0.0
         for s in STEPS:
             st = project.step(s)
             if st.get("status") == "done" and st.get("key") == self._key(project, s, preset):
                 sec = 0.0
             else:
-                sec = units(s, preset, info, project.data["steps"]) * self.rates.get(s, 0) + (2 if s == "pruefen" else 0)
+                sec = units(s, preset, info, steps) * self.rates.get(s, 0) + (2 if s == "pruefen" else 0)
             out[s] = round(sec)
             total += sec
         out["gesamt"] = round(total)
@@ -386,7 +396,7 @@ class Runner:
         rate = seconds / amount
         old = self.rates.get(s, rate)
         self.rates[s] = round(0.5 * old + 0.5 * rate, 6)
-        self.rates_file.write_text(json.dumps(self.rates, indent=1), encoding="utf-8")
+        self.rates_file.write_text(json.dumps({"fassung": RATE_VERSION, **self.rates}, indent=1), encoding="utf-8")
 
     def _check(self):
         if self.cancel_flag.is_set():
@@ -784,7 +794,10 @@ class Runner:
         else:
             f = size / 2  # 90° Blickwinkel: Brennweite = halbe Bildbreite
             cam = ["--ImageReader.single_camera_per_folder", "1",
-                   "--ImageReader.camera_params", f"{f},{f},{size / 2},{size / 2}"]
+                   "--ImageReader.camera_params", f"{f},{f},{size / 2},{size / 2}",
+                   # Merkmale immer auf 640 Pixeln suchen: Das genügt für die Kamerapositionen und hält das Vergleichen
+                   # kurz. Die volle Größe braucht nur das Training.
+                   "--FeatureExtraction.max_image_size", str(PRESETS["schnell"]["size"])]
         log = project.dir / "protokoll.txt"
         colmap = tools.tool("colmap")
         cpu = ["--FeatureExtraction.use_gpu", "0"]
@@ -893,7 +906,7 @@ class Runner:
         txt.mkdir()
         self._exec([colmap, "model_converter", "--input_path", str(model), "--output_path", str(txt),
                     "--output_type", "TXT"], log=log)
-        out = write_preview(project.dir, flat, n_img)
+        out = write_preview(project.dir, flat, n_img, tilted=kind_of(project) == "insv")
         if len(pieces) > 1:
             out["stuecke"] = pieces
         return out
@@ -1144,11 +1157,29 @@ def path_spikes(centres: list) -> list[int]:
     return [int(i) + 1 for i in np.nonzero(away > 3 * near)[0]]
 
 
-def write_preview(folder: Path, flat: bool, n_img: int) -> dict:
+def level(up: list, centres: list) -> list[float]:
+    """„Oben“ geraderücken, wenn die Kamera schief befestigt war (vor der Brust hing sie 40° nach vorne gekippt).
+    Annahme: Man geht überwiegend waagerecht. Also zählt von der Oben-Richtung der Kamera nur, was quer zum Weg steht.
+    Auf Treppen und steilen Hängen stimmt das nicht ganz."""
+    u, c = np.array(up, float), np.array(centres, float)
+    if len(c) < 8:
+        return list(up)
+    c -= c.mean(0)
+    spread = c.T @ c
+    if np.trace(spread) < 1e-9:
+        return list(up)
+    out = np.linalg.solve(spread / np.trace(spread) + 0.05 * np.eye(3), u)
+    return [round(float(v), 5) for v in out / np.linalg.norm(out)]
+
+
+def write_preview(folder: Path, flat: bool, n_img: int, tilted: bool = False) -> dict:
     """vorschau_punkte.json für die 3D-Ansicht aus colmap/txt: Punkte, Kameras mit Blickrichtung, oben, Objektiv.
-    Gibt das Ergebnis von Schritt 4 zurück (n_img: Zahl der Bilder, die verortet werden sollten)."""
+    Gibt das Ergebnis von Schritt 4 zurück (n_img: Zahl der Bilder, die verortet werden sollten).
+    tilted: Die Kamera kann schief befestigt sein (Rohdatei; ein 360-Video aus Insta360 Studio ist schon ausgerichtet)."""
     txt = folder / "colmap" / "txt"
     points, centers, registered, up = Runner._read_txt(txt)
+    if tilted:
+        up = level(up, [c["c"] for c in centers])
     data = {"punkte": points, "kameras": centers, "oben": up, "flach": flat}
     cams = [l.split() for l in open(txt / "cameras.txt", encoding="utf-8") if l.strip() and not l.startswith("#")]
     if cams:
@@ -1241,5 +1272,5 @@ def upgrade_preview(project: "Project") -> bool:
         return False
     if '"objektiv"' in f.read_text(encoding="utf-8")[-200:]:
         return False
-    write_preview(project.dir, kind_of(project) == "flach", 0)
+    write_preview(project.dir, kind_of(project) == "flach", 0, tilted=kind_of(project) == "insv")
     return True

@@ -78,6 +78,13 @@ Brush sucht die Maske zu `X/v0/f0001.jpg` unter `X/masks/f0001.png` und ignorier
 `training_folder` legt sie richtig hin. Prüfen lässt sich das, indem man die ausgeblendeten Stellen pink übermalt: Im Splat darf
 kein Pink auftauchen.
 
+### Wo oben ist
+
+Insta360 Studio richtet den Horizont aus, die Rohdatei nicht. Vor der Brust hing die Kamera 40° nach vorne gekippt, und so schief
+stand dann auch der Wald. `level` rückt das gerade: Man geht überwiegend waagerecht, also muss „oben“ quer zum Weg stehen. Danach
+blieben 3° zum Waldboden. Auf Treppen und steilen Hängen stimmt es weniger; genauer ginge es mit dem Lagesensor, dessen Werte
+ebenfalls im Anhang der Datei stehen.
+
 ### Verortet heißt nicht richtig verortet
 
 `path_spikes` zählt Aufnahmeorte, die aus dem Weg herausspringen, und zeigt sie bei den Kamerapositionen an.

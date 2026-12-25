@@ -54,7 +54,7 @@ class PresetTest(unittest.TestCase):
     def test_order(self):
         """Gründlicher = mehr Bilder, mehr Auflösung, mehr Training."""
         s, a, g = (pl.PRESETS[k] for k in ("schnell", "ausgewogen", "gruendlich"))
-        for key in ("bilder", "size", "steps", "features"):
+        for key in ("bilder", "size", "steps"):
             self.assertLess(s[key], a[key])
             self.assertLess(a[key], g[key])
 
@@ -83,6 +83,35 @@ class ProjectTest(unittest.TestCase):
         again = pl.Project(p.dir)
         self.assertEqual(again.step("bilder")["status"], "error")  # Lauf wurde unterbrochen
         self.assertIn("Unterbrochen", again.step("bilder")["detail"])
+
+    def test_camera_time_grows_with_pairs(self):
+        # gemessen: 72 Handybilder 43 s, 120 Handybilder 69 s, 216 Ansichten (360°, Schnell) 225 bis 348 s
+        def sec(preset, kind, n):
+            p = {**pl.effective(pl.PRESETS[preset], kind), "bilder": n}
+            return pl.units("kamera", p, None) * pl.RATE_DEFAULTS["kamera"]
+        for got, low, high in ((sec("ausgewogen", "flach", 72), 30, 90), (sec("ausgewogen", "flach", 120), 50, 140),
+                               (sec("schnell", "insv", 36), 200, 350)):
+            self.assertTrue(low < got < high, got)
+
+    def test_old_rates_are_dropped_when_units_change(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "_l.json"
+            f.write_text('{"kamera": 0.8, "training": 0.5}')
+            r = pl.Runner(f)
+            self.assertEqual((r.rates["kamera"], r.rates["training"]), (pl.RATE_DEFAULTS["kamera"], 0.5))
+            r._learn("kamera", 100, 10)
+            self.assertAlmostEqual(pl.Runner(f).rates["kamera"], r.rates["kamera"])
+
+    def test_estimate_of_other_level_ignores_present_frames(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "v.mp4").write_bytes(b"x")
+            p, r = pl.Project.create(root, root / "v.mp4"), pl.Runner(root / "_l.json")
+            p.update("pruefen", status="done", result={"kind": "insv", "duration": 24, "width": 5760, "height": 2880, "fps": 24})
+            before = r.estimate(p, "schnell")["kamera"]
+            key = r._key(p, "bilder", pl.effective(pl.PRESETS["ausgewogen"], "insv"))
+            p.update("bilder", status="done", key=key, result={"count": 72})
+            self.assertEqual(r.estimate(p, "schnell")["kamera"], before)
 
     def test_estimate_skips_done_steps(self):
         p = pl.Project.create(self.root, self.video)
@@ -409,6 +438,17 @@ class PathTest(unittest.TestCase):
         turn = np.stack([np.cos(t), 0 * t, np.sin(t)], 1)  # im Kreis gehen ist kein Sprung
         self.assertEqual(pl.path_spikes(turn.tolist()), [])
         self.assertEqual(pl.path_spikes(walk[:3].tolist()), [])
+
+
+    def test_level(self):
+        t = np.linspace(0, 10, 40)
+        tilt = [0, -math.cos(math.radians(40)), math.sin(math.radians(40))]  # oben = -y, Kamera 40° nach vorne gekippt
+        walk = np.stack([0.2 * np.sin(3 * t), 0.05 * np.sin(8 * t), t], 1).tolist()
+        up = np.array(pl.level(tilt, walk))
+        self.assertLess(math.degrees(math.acos(-up[1])), 4)
+        loop = np.stack([3 * np.cos(t), 0.1 * np.sin(5 * t), 2 * np.sin(t)], 1).tolist()  # gerade gehalten: bleibt so
+        self.assertLess(math.degrees(math.acos(-pl.level([0, -1, 0], loop)[1])), 2)
+        self.assertEqual(pl.level([0, -1, 0], [[1, 1, 1]] * 20), [0, -1, 0])  # Kamera stand still
 
 
 class TrainingFolderTest(unittest.TestCase):
