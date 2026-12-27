@@ -144,13 +144,33 @@ svg[data-icon] { width: 16px; height: 16px; flex: none; }
 .overlay-info { position: absolute; left: 18px; top: 78px; padding: 12px 16px; border-radius: 16px; z-index: 3; max-width: 360px; }
 .overlay-info .big { font-family: var(--n-font-display); font-size: 20px; font-weight: 650; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
 .overlay-info .small { font-size: 11.5px; color: var(--n-dim); margin-top: 2px; line-height: 1.5; }
+/* Karten links im Splat untereinander */
+.infos { position: absolute; left: 18px; top: 78px; z-index: 3; display: grid; gap: 10px; justify-items: start; }
+.infos .overlay-info { position: relative; left: auto; top: auto; }
+#person-card { width: 330px; }
+#person-card .big { font-size: 16px; }
+#person-card .row { display: flex; gap: 6px; margin-top: 12px; }
+#person-card .row .n-btn { height: 30px; font-size: 12px; }
+#person-card .track { margin-top: 10px; height: 2px; border-radius: 1px; background: rgba(255,255,255,.08); overflow: hidden; }
+#person-card .track i { display: block; height: 100%; width: 0; background: var(--n-accent); box-shadow: 0 0 10px var(--n-accent); transition: width .4s var(--n-ease); }
+#person-card .small.warn { margin: 6px 0 8px; padding: 0; border: 0; }
+/* Abspielen der bewegten Person: Der Regler ist zugleich der Fortschritt */
+.play { position: absolute; left: 50%; bottom: 154px; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; width: min(560px, calc(100% - 36px)); padding: 5px 6px; border-radius: 999px; z-index: 4; }
+.play .t { min-width: 44px; text-align: right; font-size: 12px; color: var(--n-dim); font-variant-numeric: tabular-nums; }
+.play .n-btn { height: 30px; min-width: 44px; background: none; font-variant-numeric: tabular-nums; }
+.play .n-btn.on { background: rgba(117,184,255,.18); color: #9bccff; }
+.play input { -webkit-appearance: none; appearance: none; flex: 1; min-width: 0; height: 20px; margin: 0; background: none; cursor: pointer; }
+.play input::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: linear-gradient(90deg, var(--n-accent) var(--at, 0%), rgba(255,255,255,.16) var(--at, 0%)); }
+.play input::-webkit-slider-thumb { -webkit-appearance: none; width: 16px; height: 16px; margin-top: -6px; border-radius: 50%; background: #fff; box-shadow: 0 1px 5px rgba(0,0,0,.4); }
+.play input:focus-visible { outline: 2px solid var(--n-accent); outline-offset: 3px; border-radius: 9px; }
+.stage:not(.with-person) .only-person { display: none; }
 .viewer-tools { position: absolute; left: 50%; transform: translateX(-50%); bottom: 104px; display: flex; gap: 4px; padding: 5px; border-radius: 999px; z-index: 4; }
 .viewer-tools .n-btn { height: 32px; background: none; }
 .viewer-tools .n-btn:hover { background: var(--n-glass-hover); }
 .viewer-tools .n-btn.on { background: rgba(117,184,255,.18); color: #9bccff; }
 /* Freies Fliegen: nur noch das Bild und unten kurz die Tasten */
-.topbar, .quality, .steps, .overlay-info, .viewer-tools { transition: opacity .25s var(--n-ease); }
-.flying > .topbar, .flying > .quality, .flying > .steps, .flying .overlay-info, .flying .viewer-tools { opacity: 0; pointer-events: none; }
+.topbar, .quality, .steps, .overlay-info, .viewer-tools, .play { transition: opacity .25s var(--n-ease); }
+.flying > .topbar, .flying > .quality, .flying > .steps, .flying .overlay-info, .flying .viewer-tools, .flying .play { opacity: 0; pointer-events: none; }
 .fly-hint { position: absolute; left: 50%; bottom: 22px; transform: translateX(-50%); display: flex; flex-wrap: wrap; justify-content: center; gap: 6px 16px; width: max-content; max-width: calc(100% - 36px); padding: 9px 18px; border-radius: 20px; font-size: 12px; color: var(--n-dim); z-index: 6; pointer-events: none; font-variant-numeric: tabular-nums; }
 .fly-hint[hidden] { display: none; }
 .fly-hint span { white-space: nowrap; }

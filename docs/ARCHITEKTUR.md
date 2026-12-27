@@ -34,6 +34,9 @@ flowchart LR
 | `maske.py` | Findet, wer die Kamera trägt, und blendet die Person aus | Der eigene Körper geht mit der Kamera mit und führt COLMAP sonst in die Irre |
 | `abgleich.py` | Findet gleiche Stellen in den Ansichten einer 360°-Aufnahme | COLMAPs eigener Vergleich braucht dafür ohne NVIDIA-Karte die meiste Zeit des ganzen Laufs |
 | `insv.py` | Rohdateien der Insta360: Anhang mit der Linsenvermessung lesen, beide Dateien finden, Karten für ffmpeg `remap` rechnen | Kein Insta360 Studio nötig, keine Naht im Bild |
+| `standort.py` | Findet, wo in einem fertigen Splat eine neue Kamera stand | COLMAPs eigene Registrierung kennt Kugels Vergleich nicht und findet schwierige Handybilder nicht |
+| `moment.py` | Bewegte Person: leeren Ort herausrechnen, Boden finden, ausschneiden, Platz je Bild | Läuft ohne NVIDIA-Karte und ohne KI-Modell in unter einer Minute |
+| `web/person.js` | Spielt die Person im Splat ab, mit gewölbtem Körper und Schatten | |
 | `web/app.js` | Liste, Schrittleiste, Qualitätswahl, Ansicht je Schritt | Zeichnet nur, was sich geändert hat |
 | `web/viewer.js` | 3D-Ansicht: Punktwolke (three.js) und Splat (Spark), Startansicht, Kamerafahrt, Fliegen mit WASD und Maus, Regler „Sauber ↔ Nebel“ | Spark läuft mit WebGL2 auch auf AMD-Karten |
 
@@ -52,7 +55,7 @@ Kanten, und die stören Kamerapositionen und Splat. Kugel lässt diesen Schritt 
   Projektordner. Der Webcam-Modus der Kamera hilft nicht: Er liefert nur zwei schmale Streifen ohne Decke und Boden.
 
 `demo_scene.py --insv` erzeugt eine künstliche Aufnahme dieser Art samt Anhang und wahrer Kamerafahrt.
-Damit gemessen: 216 von 216 Ansichten verortet, 6,6 cm mittlerer Fehler auf 12,3 m Weg, so genau wie beim fertigen 360°-Video.
+Damit gemessen: 216 von 216 Ansichten verortet, 1,4 cm mittlerer Fehler auf 12,3 m Weg.
 
 Mit einer echten Aufnahme (Waldweg, Kamera vor der Brust) kam dazu:
 
@@ -95,7 +98,7 @@ ebenfalls im Anhang der Datei stehen.
 - **Normale Videos** laufen durch dieselben fünf Schritte. Schritt 3 bringt die Bilder nur auf die Arbeitsgröße, statt sie zu zerlegen.
   COLMAP rechnet ohne Rig, schätzt den Blickwinkel des Objektivs mit (Startwert wie eine Handy-Hauptkamera) und nimmt pro Stufe mehr Bilder,
   weil ein Handybild viel weniger sieht als ein 360°-Bild. Hochkant-Videos und iPhone-HDR werden beim Lesen berücksichtigt.
-- **Mapper:** Beim Handy zuerst der schrittweise, er ist im Beispielraum viel genauer (5,6 statt 156 cm). Verortet er weniger als
+- **Mapper:** Beim Handy zuerst der schrittweise, er ist im Beispielraum viel genauer (1,5 cm mittlerer Fehler; der globale lag über einen Meter daneben). Verortet er weniger als
   die Hälfte der Bilder, folgt der globale, und das Ergebnis mit mehr Bildern gewinnt. In der echten Zimmeraufnahme waren das
   54 statt 23 Bilder im größten Stück.
 - **Zerfallene Aufnahmen:** Schritt 4 merkt sich alle Stücke ab drei Bildern mit ihrer Zeit im Video. Die Kamerapositionen der
@@ -153,7 +156,12 @@ Links blendet der Regler diese Splats aus, rechts macht er sie länger, weicher 
 COLMAP rechnet mit normalen Kamerabildern. Deshalb zerlegt Kugel jedes 360°-Bild in einen Ring aus Ansichten mit 90° Blickwinkel.
 Diese Ansichten gehören fest zusammen: Sie sind im selben Augenblick am selben Ort entstanden. Kugel sagt das COLMAP als sogenanntes **Rig**.
 Dadurch findet COLMAP nur eine Position je 360°-Bild statt sechs voneinander unabhängige, was die Berechnung stabiler und genauer macht.
-Beim Beispielraum lagen die berechneten Positionen im Mittel 6 cm neben der echten Fahrt, auf einem Weg von 12,5 m.
+Beim Beispielraum lagen die berechneten Positionen im Mittel 2,8 cm neben der echten Fahrt, auf einem Weg von 12,5 m.
+
+**Brennweite festhalten** (`fixed_optics`): Kugel schneidet die Ansichten selbst aus, ihre Brennweite ist also genau bekannt.
+Anfangs durfte COLMAP sie nachstellen. Blicken alle Ansichten waagerecht („Schnell“ und „Ausgewogen“), fällt eine falsche
+senkrechte Brennweite aber nicht auf: Im Beispielraum wurde aus 320 der Wert 217, und der Raum geriet 1,5-mal zu hoch.
+Aufgefallen ist das erst, als eine zweite Kamera ihren Platz darin finden sollte. 360°-Aufnahmen von davor gelten als veraltet.
 
 ## Schneller zuordnen
 
@@ -167,9 +175,51 @@ Richtungen. `abgleich.py` macht dasselbe in drei Schritten:
 3. **Geometrie prüfen** mit COLMAPs `geometric_verifier`, mit höchstens 2.000 statt 10.000 Versuchen je Paar. Das hilft
    bei sich wiederholenden Mustern, wo viele falsche Paare sonst bis zur Grenze durchgerechnet werden.
 
-Das Ergebnis ist gleich gut: Der Weg im Wald weicht um 0,003 % seiner Länge vom alten ab, im Beispielraum liegt der Fehler zur
-wahren Fahrt bei 7,1 cm vorher und nachher. Scheitert der eigene Vergleich, nimmt Kugel den von COLMAP. Handyvideos nutzen
+Das Ergebnis ist gleich gut: Der Weg im Wald weicht um 0,003 % seiner Länge vom alten ab, im Beispielraum ist der Fehler zur
+wahren Fahrt vorher und nachher gleich. Scheitert der eigene Vergleich, nimmt Kugel den von COLMAP. Handyvideos nutzen
 weiter COLMAPs Vergleich: Dort sind es wenige Paare und unter einer Minute.
+
+## Bewegte Person (`standort.py`, `moment.py`, `web/person.js`)
+
+```mermaid
+flowchart LR
+  A[Video vom Stativ] --> B[Leerer Ort<br>Median aus 21 Bildern]
+  B --> C[Standort der Kamera<br>im fertigen Splat]
+  A --> D[Wo ist es anders<br>als am leeren Ort?]
+  B --> D
+  C --> E[Boden unter den Füßen<br>gibt die Entfernung]
+  D --> E
+  D --> F[Ausschneiden, wölben]
+  E --> G[person.json + person.bin]
+  F --> G
+```
+
+- **Leerer Ort:** Steht die Kamera still, ist an jeder Stelle meist der Hintergrund zu sehen. Der mittlere Wert über die Zeit
+  zeigt den Ort ohne Person. Bewegt sich fast das ganze Bild, stand die Kamera nicht still, und Kugel sagt das.
+- **Standort:** Der leere Ort bekommt dieselben Merkmale wie die Bilder des Splats. Zu jeder gemeinsamen Stelle ist der Ort im
+  Raum schon bekannt; aus dreien folgt eine Kameralage (P3P). Viele Treffer sind falsch, beim Handy vor Wiederholmustern bis zu
+  87 %. Deshalb stammen die drei Treffer eines Versuchs immer aus demselben alten Bild: Zeigt es wirklich dieselbe Stelle,
+  stimmen die meisten. Mit der gefundenen Lage sucht ein zweiter Durchgang gezielt weitere Treffer.
+- **Brennweite:** Beim Handy wird sie mitgesucht. Stammt der Raum vom selben Handy, ist sie bekannt. Das zählt: Ohne sie lag die
+  Kamera bis zu 96 cm daneben, mit ihr 3 cm.
+- **Schatten:** Ein Schatten macht den Boden dunkler, ohne seine Farbe zu ändern. Rund um die Füße zählt so eine Verdunklung
+  deshalb kaum als Person.
+- **Entfernung:** Mit einer Kamera weiß man nur die Richtung. Kugel legt eine Ebene durch die Splats am Boden und schneidet sie
+  mit dem Blick zu den Füßen. In der Luft trifft dieser Blick den Boden weit hinter der Person; die gerade Linie vom Absprung zur
+  Landung ersetzt diese Bilder (`chords`).
+- **Anzeige:** Je Bild eine Karte mit Durchsichtigkeit (WebP), darunter ein Streifen mit der Wölbung aus dem Umriss, wie bei einem
+  aufgeblasenen Ballon. Der Shader zieht daraus Vorder- und Rückseite auseinander. Die Karte schreibt Tiefe, deshalb verdecken
+  Splats davor die Person richtig. Ihr Schatten dunkelt die Splats am Boden ab, im Sprung weiter und schwächer.
+- **Neuer Raum, neue Person:** COLMAPs Koordinaten ändern sich mit jeder Rechnung. Wird der Raum neu berechnet, setzt Kugel die
+  Person danach von selbst neu ein.
+
+Gemessen mit der künstlichen Figur (`demo_scene.py --figur`), deren Weg bekannt ist:
+
+| Video | Standort der Kamera | Platz am Boden, Mitte / 90 % / höchstens |
+|---|---|---|
+| Handy | 3 bis 5 cm | 9 / 22 / 26 cm |
+| 360°, fertiges Video | 1,8 cm | 10 / 20 / 23 cm |
+| 360°, Rohdatei | 2,1 cm | 9 / 16 / 21 cm |
 
 ## Frei fliegen
 
@@ -202,4 +252,5 @@ gesehenen Bereichs.
 | `stuecke\1`, `stuecke\2` … | Kamerapositionen der anderen Stücke, falls eine Handyaufnahme zerfallen ist |
 | `vorschau_punkte.json` | Verkleinerte Punktwolke, Kameraweg mit Blickrichtungen und Objektiv für die Anzeige |
 | `splat\ergebnis.ply` | Der fertige Gaussian Splat |
+| `person\` | Die bewegte Person: `person.bin` (alle Bilder hintereinander), `person.json` (Platz, Richtung und Größe je Bild) |
 | `protokoll.txt` | Alles, was die Programme ausgegeben haben |

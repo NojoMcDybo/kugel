@@ -22,6 +22,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # wir verteilen selbst auf die Kerne; muss vor numpy stehen, sonst mehr als doppelt so langsam
+
 import capture
 import insv
 import notch
@@ -33,6 +35,7 @@ WEB = ROOT / "web"
 DATA = Path(os.environ.get("KUGEL_DATA", ROOT / "aufnahmen"))
 EXAMPLE = ROOT / "beispiel" / "beispielraum.mp4"
 FLAT_EXAMPLE = ROOT / "beispiel" / "handyvideo.mp4"
+FIGURE_EXAMPLE = ROOT / "beispiel" / "turnen.mp4"
 APP_PORT = 47831
 IDLE_CHECKS = 6  # 6 × 10 s ohne Lebenszeichen der Seite: Server beendet sich
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -66,6 +69,9 @@ def summary(p: pl.Project) -> dict:
     running = next((s for s in pl.STEPS if steps[s].get("status") == "running"), None)
     error = next((s for s in pl.STEPS if steps[s].get("status") == "error"), None)
     info = steps["pruefen"].get("result") or {}
+    person = d.get("person") or {}
+    if person.get("status") == "running":
+        running, steps = "person", {**steps, "person": person}
     return {"id": p.id, "name": d["name"], "created": d["created"], "preset": d.get("preset"),
             "last_done": last, "running": running, "error": error,
             "progress": steps[running].get("progress", 0) if running else None,
@@ -77,6 +83,7 @@ def details(p: pl.Project) -> dict:
     d = p.public()
     d["estimates"] = {k: runner.estimate(p, k) for k in pl.PRESETS}
     d["log_tail"] = _tail(p.dir / "protokoll.txt", 30)
+    d["verzerrt"] = pl.stretched(p)
     return d
 
 
@@ -108,13 +115,13 @@ def camera_folder(drives=None) -> Path | None:
     return None
 
 
-def pick_video() -> str | None:
+def pick_video(title="Video auswählen (360° oder Handy)") -> str | None:
     """Windows-Dateiauswahl (PowerShell, STA). Hängt eine Kamera als Laufwerk am PC, beginnt sie dort."""
     card = camera_folder()
     start = f"$d.InitialDirectory = '{card}';" if card else ""
     script = ("Add-Type -AssemblyName System.Windows.Forms;"
               "$d = New-Object System.Windows.Forms.OpenFileDialog;"
-              "$d.Title = 'Video auswählen (360° oder Handy)';"
+              f"$d.Title = '{title}';"
               "$d.Filter = 'Videos (*.mp4;*.mov;*.m4v;*.insv)|*.mp4;*.mov;*.m4v;*.insv|Alle Dateien (*.*)|*.*';"
               + start +
               "if ($d.ShowDialog() -eq 'OK') { [Console]::OutputEncoding = [Text.Encoding]::UTF8; $d.FileName }")
@@ -154,6 +161,11 @@ def notch_state() -> dict | None:
             prog = cur.step(s).get("progress", 0)
             return {"subtitle": f"{cur.data['name']} · {pl.STEP_LABELS[s]}", "value": f"{round(prog * 100)} %",
                     "progress": prog, "actions": [{"id": "abbrechen", "label": "Abbrechen", "icon": "close"}]}
+        person = cur.data.get("person") or {}
+        if person.get("status") == "running":
+            prog = person.get("progress", 0)
+            return {"subtitle": f"{cur.data['name']} · Person", "value": f"{round(prog * 100)} %", "progress": prog,
+                    "actions": [{"id": "abbrechen", "label": "Abbrechen", "icon": "close"}]}
     # kurz nach dem Ende: Ergebnis zeigen (10 min), beim ersten Mal klappt die Notch auf
     for p in projects.values():
         tr = p.step("training")
@@ -257,6 +269,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"tools": tools.status(), "busy": runner.busy(),
                                    "current": cur.id if cur else None, "presets": presets_public(),
                                    "example": EXAMPLE.exists(), "flach_beispiel": FLAT_EXAMPLE.exists(),
+                                   "figur_beispiel": FIGURE_EXAMPLE.exists(),
                                    "notch": {"an": notch.available(), "videos": notch.received_videos(known)},
                                    "projects": [summary(p) for p in sorted(projects.values(),
                                                                            key=lambda p: -p.data["created"])]})
@@ -355,6 +368,31 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"fehler": "Es fehlen Werkzeuge: " + ", ".join(missing)}, 400)
                 if not runner.start(p, preset, body.get("bis", "training")):
                     return self._json({"fehler": "Es läuft schon eine Berechnung."}, 409)
+                return self._json({"ok": True})
+            if parts[1] == "person":
+                if p.step("training").get("status") != "done":
+                    return self._json({"fehler": "Erst den Splat fertig bauen, dann kommt die Person hinein."}, 409)
+                if pl.stretched(p):
+                    return self._json({"fehler": "Dieser Raum ist zu hoch geraten. Klick erst einmal auf „Weiterbauen“."}, 409)
+                if runner.busy():
+                    return self._json({"fehler": "Es läuft schon eine Berechnung."}, 409)
+                path = str(FIGURE_EXAMPLE) if body.get("beispiel") else body.get("pfad") or pick_video("Video mit der Person auswählen")
+                if not path:
+                    return self._json({"abgebrochen": True})
+                if not Path(path).exists():
+                    return self._json({"fehler": f"Datei nicht gefunden: {path}"}, 400)
+                if not runner.start_person(p, Path(path)):
+                    return self._json({"fehler": "Es läuft schon eine Berechnung."}, 409)
+                return self._json({"ok": True})
+            if parts[1] == "person-weg":
+                if runner.current is p:
+                    return self._json({"fehler": "Erst die laufende Berechnung abbrechen."}, 409)
+                if (p.dir / "person").exists():
+                    bin_ = DATA / "_papierkorb"
+                    bin_.mkdir(exist_ok=True)
+                    shutil.move(str(p.dir / "person"), str(bin_ / f"{p.dir.name}-person-{time.strftime('%H%M%S')}"))
+                p.data.pop("person", None)
+                p.save()
                 return self._json({"ok": True})
             if parts[1] == "stueck":
                 try:

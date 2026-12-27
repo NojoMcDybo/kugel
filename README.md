@@ -2,7 +2,8 @@
 
 Macht aus einem Video einen **Gaussian Splat**: einen Raum, durch den man sich frei bewegen kann. Das Video kann ein
 360°-Video (Insta360 ONE RS) oder ein normales Handyvideo sein, oder es kommt live vom iPhone.
-Erster Prototyp für Windows, Phase 1 aus dem Projektplan „360° zu 4D“. Alles läuft lokal. Eine NVIDIA-Karte ist nicht nötig, die AMD-Karte reicht.
+In den fertigen Raum lässt sich ein bewegter Mensch stellen, den man abspielen, anhalten und umfliegen kann.
+Prototyp für Windows, Phase 1 aus dem Projektplan „360° zu 4D“ mit einem ersten Schritt in Phase 2. Alles läuft lokal. Eine NVIDIA-Karte ist nicht nötig, die AMD-Karte reicht.
 
 ## Starten
 
@@ -59,6 +60,29 @@ Ein eigenes Fenster öffnet sich (Edge im App-Modus). Schließt du das Fenster, 
 
 Wechselst du später die Qualität, rechnet Kugel nur die Schritte neu, die sich dadurch ändern.
 
+## Bewegte Person in den Splat stellen
+
+![Die Beispielfigur steht, springt und läuft im Splat](docs/person.png)
+
+1. Den leeren Ort filmen und den Splat bauen, wie oben.
+2. Kamera am selben Ort auf ein Stativ stellen und **bis zu 20 Sekunden** filmen, wie sich jemand davor bewegt.
+3. Im fertigen Splat auf **Person** klicken und das Video auswählen. Nach etwa einer Minute steht die Person an ihrem Platz.
+   Zum Ausprobieren gibt es im Beispielraum das **Beispiel**, eine künstliche Figur mit Salto.
+
+Danach läuft unten eine Leiste: abspielen und anhalten (auch mit der Leertaste und mitten im Flug), Zeitpunkt ziehen, Zeitlupe.
+Umsehen und Fliegen gehen dabei wie immer. „Startansicht“ stellt dich dorthin, wo die Kamera stand.
+
+Damit es klappt:
+- **Kamera nicht bewegen**, auch nicht in der Hand halten. Am besten steht sie so, dass viel vom Raum zu sehen ist.
+- **Füße im Bild.** Daran erkennt Kugel, wo die Person steht. Sprünge sind kein Problem.
+- **Licht und Möbel lassen, wie sie beim ersten Film waren.** Kugel vergleicht mit dem leeren Ort.
+- **Eine Person.** Sind mehrere im Bild, nimmt Kugel die größte.
+- Kleidung, die sich vom Hintergrund abhebt, wird sauberer ausgeschnitten.
+- Das Handy zeigt die Person schärfer, die 360°-Kamera findet ihren Standort sicherer. Beides geht.
+
+Eine Kamera sieht nur eine Seite. Den Körper wölbt Kugel aus dem Umriss, und hinten zeigt es die gespiegelte Vorderseite.
+Von vorne und schräg sieht das gut aus, genau von der Seite ist die Person zu schmal.
+
 ## Live vom Handy aufnehmen
 
 „Vom Handy aufnehmen“ öffnet eine große Vorschau mit Aufnahmeknopf, Bildzähler und einer Schärfe-Anzeige.
@@ -107,8 +131,11 @@ Beispielraum, 15 Sekunden Video, Stufe „Schnell“:
 |---|---|---|
 | Bilder | 2 s | 36 von 108 Bildern ausgewählt |
 | Ansichten | 2 s | 216 Ansichten |
-| Kamerapositionen | 2,4 min | 216 von 216 verortet, mittlerer Fehler 6 cm |
-| Splat | 54 s | 102.631 Splats, 24 MB |
+| Kamerapositionen | 2,7 min | 216 von 216 verortet, mittlerer Fehler 2,8 cm |
+| Splat | 53 s | 105.055 Splats, 25 MB |
+
+Künstliche Figur im Beispielraum, 7 Sekunden Handyvideo in Full HD: 35 bis 50 Sekunden bis zur fertigen Person. Der Standort der Kamera
+stimmt auf 2 bis 5 cm, der Platz der Figur am Boden meist auf 10 cm (höchstens 26 cm), ihre Größe auf 1 %.
 
 Echter Waldweg aus der Rohdatei der Insta360, 24 Sekunden, Kamera vor der Brust, Stufe „Ausgewogen“:
 
@@ -146,14 +173,16 @@ Python 3.14 mit numpy. Kugel braucht numpy für die Rohdateien der Insta360 (`in
 | `insv.py` | Liest die Rohdateien der Insta360 samt Vermessung der Linsen |
 | `maske.py` | Findet, wer die Kamera trägt, und blendet die Person aus |
 | `abgleich.py` | Ordnet die Ansichten einander zu, etwa zehnmal so schnell wie COLMAP ohne NVIDIA-Karte |
+| `standort.py` | Findet heraus, wo in einem fertigen Splat eine neue Kamera stand |
+| `moment.py` | Schneidet die bewegte Person aus und bestimmt für jedes Bild ihren Platz im Raum |
 | `tools.py` | Findet ffmpeg, COLMAP, Brush (und openssl für die direkte Handy-Verbindung) |
 | `capture.py` | Live-Aufnahme: nimmt Bilder an (aus dem Fenster oder vom iPhone), Handy-Server im WLAN mit eigenem Zertifikat |
 | `notch.py` | Anbindung an die Notch: Fortschritt als Live Activity, Ablage, Videos aus dem Empfangsordner |
 | `kugel_cli.py` | Dasselbe ohne Oberfläche: `python kugel_cli.py video.mp4 --stufe schnell --abschnitt 14-38` |
-| `demo_scene.py` | Rendert den Beispielraum samt echter Kamerafahrt: 360° (`beispielraum.mp4`) oder mit `--flach` als Handyvideo (`handyvideo.mp4`) |
+| `demo_scene.py` | Rendert den Beispielraum samt echter Kamerafahrt: 360° (`beispielraum.mp4`) oder mit `--flach` als Handyvideo (`handyvideo.mp4`). Mit `--figur` steht die Kamera still und eine Figur turnt davor: `python demo_scene.py beispiel\turnen.mp4 --figur --flach --sekunden 7 --fps 25 --breite 1920` |
 | `genauigkeit.py` | Vergleicht die berechneten Kamerapositionen mit der echten Fahrt des Beispielraums |
 | `test_pipeline.py` | Schnelle Tests: `.venv\Scripts\python -m unittest test_pipeline -v` |
-| `web\` | Oberfläche (`index.html`, `app.js`, `viewer.js`, `capture.js`, `app.css`) im nojo-Design, `handy.html` ist die Aufnahmeseite fürs iPhone |
+| `web\` | Oberfläche (`index.html`, `app.js`, `viewer.js`, `person.js`, `capture.js`, `app.css`) im nojo-Design, `handy.html` ist die Aufnahmeseite fürs iPhone |
 | `web\spur.js` | Live-Analyse beim Filmen: Punkte finden und verfolgen, Netz zeichnen, warnen. `web\spur-pruefen.html?video=…` spielt ein Video zum Prüfen durch |
 | `aufnahmen\` | Ein Ordner je Aufnahme mit allen Zwischenergebnissen und `protokoll.txt`. Entfernte Aufnahmen landen in `_papierkorb` |
 | `docs\ARCHITEKTUR.md` | Wie die Teile zusammenspielen |
@@ -164,8 +193,10 @@ Python 3.14 mit numpy. Kugel braucht numpy für die Rohdateien der Insta360 (`in
   (Waldweg). Die Handyseite in Safari auf einem echten iPhone steht noch aus.
 - Handyvideos zerfallen an glatten Wänden und bei schnellen Schwenks in Stücke. Verbinden lassen sie sich nachträglich nicht,
   weil an der Bruchstelle nichts zum Wiedererkennen im Bild ist. Auch mehr Bilder und feinere Merkmale halfen dort nicht.
-- Statische Szenen, also Phase 1. Ausgeblendet wird nur, wer die Kamera trägt, und nur bei Rohdateien der Insta360. Andere
-  Personen verschmieren; am besten einen Abschnitt ohne sie wählen. 4D kommt später.
+- Der Raum selbst muss stillhalten. Ausgeblendet wird nur, wer die Kamera trägt, und nur bei Rohdateien der Insta360. Andere
+  Personen verschmieren; am besten einen Abschnitt ohne sie wählen.
+- Die bewegte Person ist bisher nur mit der künstlichen Figur geprüft, noch nicht mit einem echten Menschen. Rundum echt
+  wird sie erst mit mehreren Kameras gleichzeitig.
 - Die Kamerapositionen brauchen auf dem Prozessor einige Minuten. Mit dem Mac mini oder einer NVIDIA-Karte ginge das schneller.
 
 ## Lizenz

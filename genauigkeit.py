@@ -44,7 +44,9 @@ def check(project: Path, truth_file: Path) -> dict:
         if name in times:
             src.append(c["c"])
             dst.append(pos[min(len(pos) - 1, round(times[name] * fps))])
-    src, dst = np.array(src), np.array(dst)
+    # Der Beispielraum zählt y nach oben, COLMAP nach unten. Ohne die Umkehr läge die Fahrt auf dem Kopf, was bei einer
+    # flachen Fahrt kaum auffiel, aber jede Abweichung in der Höhe doppelt zählte.
+    src, dst = np.array(src), np.array(dst) * [1, -1, 1]
     s, r, t = umeyama(src, dst)
     err = np.linalg.norm((s * (r @ src.T)).T + t - dst, axis=1)
     path_len = np.linalg.norm(np.diff(dst, axis=0), axis=1).sum()

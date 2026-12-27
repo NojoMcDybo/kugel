@@ -17,7 +17,9 @@ import numpy as np
 import abgleich
 import insv
 import maske
+import moment
 import pipeline as pl
+import standort
 
 
 def rot(q, v):
@@ -425,6 +427,9 @@ class MaskTest(unittest.TestCase):
         self.assertEqual(struct.unpack(">II", data[16:24]), (2, 3))
         start = data.index(b"IDAT") + 4
         self.assertEqual(zlib.decompress(data[start:-16]), b"\0\xff\0\0\0\xff\0\xff\xff")
+        grey = maske.png(np.array([[7, 200]], np.uint8))
+        start = grey.index(b"IDAT") + 4
+        self.assertEqual(zlib.decompress(grey[start:-16]), bytes([0, 7, 200]))
 
 
 class PathTest(unittest.TestCase):
@@ -606,6 +611,215 @@ class SectionTest(unittest.TestCase):
         self.assertEqual(pl.source(self.p, info, length=394)[0], ["-i", self.p.data["video"]])
 
 
+class OpticsTest(unittest.TestCase):
+    """Bei 360° kennt Kugel die Brennweite. COLMAP darf sie nicht verstellen, sonst wird der Raum zu hoch."""
+
+    def test_focal_length_stays_fixed(self):
+        self.assertEqual(pl.fixed_optics("GlobalMapper", "360"),
+                         ["--GlobalMapper.ba_refine_focal_length", "0", "--GlobalMapper.refine_sensor_from_rig", "0"])
+        self.assertIn("--Mapper.ba_refine_sensor_from_rig", pl.fixed_optics("Mapper", "360"))
+        self.assertEqual(pl.fixed_optics("Mapper", "insv"), ["--Mapper.ba_refine_focal_length", "0"])
+
+    def test_old_level_projects_are_recomputed(self):
+        """Nur Stufen, bei denen alle Ansichten waagerecht blicken, waren betroffen."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "v.mp4").write_bytes(b"x")
+            p, r = pl.Project.create(root, root / "v.mp4"), pl.Runner(root / "_l.json")
+            hashed = []
+            with mock.patch.object(pl, "_hash", lambda parts: hashed.append(parts) or "x"):
+                for kind, name in (("360", "schnell"), ("360", "ausgewogen"), ("360", "gruendlich"), ("insv", "ausgewogen"), ("flach", "schnell")):
+                    p.update("pruefen", status="done", result={"kind": kind})
+                    r._key(p, "kamera", pl.effective(pl.PRESETS[name], kind))
+            self.assertEqual([h.get("brennweite") for h in hashed], ["fest", "fest", None, None, None])
+
+
+    def test_old_rooms_are_recognised(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "v.mp4").write_bytes(b"x")
+            p = pl.Project.create(root, root / "v.mp4")
+            p.update("pruefen", status="done", result={"kind": "360"})
+            self.assertFalse(pl.stretched(p))
+            (p.dir / "colmap" / "txt").mkdir(parents=True)
+            cams = p.dir / "colmap" / "txt" / "cameras.txt"
+            cams.write_text("# Kameras\n1 PINHOLE 640 640 318.9 216.4 320 320\n")
+            self.assertTrue(pl.stretched(p))
+            cams.write_text("# Kameras\n1 PINHOLE 640 640 320 320 320 320\n")
+            self.assertFalse(pl.stretched(p))
+
+
+class StandpointTest(unittest.TestCase):
+    """Wo stand die Kamera? Aus Blickrichtungen zu bekannten Punkten."""
+
+    def setUp(self):
+        rng = self.rng = np.random.default_rng(3)
+        self.x = rng.uniform(-3, 3, (160, 3)) + [0, 0, 6]
+        a = 0.4
+        self.r = np.array([[math.cos(a), 0, math.sin(a)], [0, 1, 0], [-math.sin(a), 0, math.cos(a)]])
+        self.t = np.array([0.3, -0.2, 0.8])
+        cam = self.x @ self.r.T + self.t
+        self.uv = cam[:, :2] / cam[:, 2:] * 900 + [640, 360]
+
+    def test_three_points(self):
+        rays = standort.pinhole(self.uv[:3], 900, 1280, 720)
+        errors = [np.abs(r - self.r).max() + np.abs(t - self.t).max() for r, t in standort.p3p(rays, self.x[:3])]
+        self.assertLess(min(errors), 1e-5)
+
+    def test_many_wrong_matches(self):
+        """Zwei Drittel der Treffer sind falsch, die Brennweite ist nur ungefähr bekannt."""
+        uv = self.uv.copy()
+        wrong = self.rng.permutation(len(uv))[:105]
+        uv[wrong] = self.rng.uniform([0, 0], [1280, 720], (len(wrong), 2))
+        groups = list(self.rng.permutation(len(uv)).reshape(4, -1))
+        found = standort.locate(lambda f: standort.pinhole(uv, f, 1280, 720), self.x, groups, focals=(800, 1000), tries=1500)
+        r, t, focal, fits = found[0]
+        self.assertLess(np.linalg.norm(r.T @ t - self.r.T @ self.t), 0.05)  # Ort der Kamera
+        self.assertAlmostEqual(focal, 900, delta=15)
+        self.assertGreaterEqual(int(np.sum(fits)), 50)
+
+
+class MomentTest(unittest.TestCase):
+    """Die bewegte Person: ausschneiden, Boden finden, Sprünge überbrücken, wölben."""
+
+    def setUp(self):
+        self.rng = np.random.default_rng(1)
+
+    def test_components(self):
+        m = np.zeros((9, 12), bool)
+        m[1:4, 1:3] = m[4, 3] = m[6:8, 7:11] = True  # die ersten beiden berühren sich über Eck
+        label, n = moment.components(m)
+        self.assertEqual(n, 2)
+        self.assertEqual(label[1, 1], label[4, 3])
+        self.assertNotEqual(label[1, 1], label[7, 8])
+        self.assertEqual(int((label > 0).sum()), int(m.sum()))
+
+    def test_soft_is_a_mean(self):
+        a = self.rng.uniform(0, 255, (30, 41)).astype(np.float32)
+        out = moment._soft(a, 3)
+        for y, x in ((0, 0), (29, 40), (15, 20), (2, 39)):
+            self.assertAlmostEqual(float(out[y, x]), float(a[max(0, y - 3):y + 4, max(0, x - 3):x + 4].mean()), delta=0.05)
+
+    def test_shadow_is_not_a_person(self):
+        empty = np.full((60, 90, 3), (150, 130, 110), np.uint8)
+        img = empty.copy()
+        img[20:40, 10:30] = (105, 91, 77)  # Schatten: dunkler, gleiche Farbe
+        img[20:40, 50:70] = (60, 80, 170)  # Hose
+        body, floor = moment.evidence(img, empty)
+        self.assertLess(floor[30, 20], 0.5)
+        self.assertGreater(min(body[30, 60], floor[30, 60]), 1.5)
+        self.assertLess(max(body[5, 5], floor[5, 5]), 0.1)
+
+    def test_fast_reading_of_four_values(self):
+        img = self.rng.integers(0, 255, (40, 50, 3), np.uint8)
+        x, y = np.meshgrid(np.linspace(-3, 48, 31), np.linspace(2, 41, 23))
+        read = moment.sampler(x, y, 50, 40)
+        four = np.dstack([img, np.zeros((40, 50, 1), np.uint8)])
+        np.testing.assert_allclose(read(four), read(img), atol=1e-3)
+
+    def test_ground_below_the_feet(self):
+        """Boden bei y = 1,5 (y zeigt nach unten), dazu eine Kiste und frei schwebender Schmutz."""
+        floor = np.column_stack([self.rng.uniform(-4, 4, 6000), 1.5 + self.rng.normal(0, 0.004, 6000), self.rng.uniform(1, 8, 6000)])
+        box = np.column_stack([self.rng.uniform(1, 2, 900), np.full(900, 0.9), self.rng.uniform(4, 5, 900)])
+        dirt = self.rng.uniform([-4, -1, 1], [4, 1.5, 8], (800, 3))
+        feet = np.array([[0.02 * i, 1.5, 4.5] for i in range(12)])
+        feet /= np.linalg.norm(feet, axis=1)[:, None]
+        n, c = moment.ground(np.vstack([floor, box, dirt]), np.zeros(3), np.array([0, -1.0, 0]), feet)
+        self.assertGreater(n @ [0, -1, 0], 0.999)
+        self.assertAlmostEqual(c, -1.5, delta=0.02)
+
+    def test_jump_does_not_throw_the_person_back(self):
+        d = np.linspace(4, 5, 75)
+        seen = d.copy()
+        seen[30:44] += 2.5 * np.sin(np.linspace(0, np.pi, 14))  # in der Luft: Boden weit dahinter
+        out = moment.chords(seen, np.ones(75, bool), 25, 0.05)
+        self.assertLess(np.abs(out - d).max(), 0.06)
+
+    def test_smooth_keeps_a_straight_walk(self):
+        way = np.column_stack([np.linspace(0, 3, 40), np.linspace(5, 4, 40)])
+        np.testing.assert_allclose(moment.smooth(way, 2.5), way, atol=1e-9)
+        noisy = way + self.rng.normal(0, 0.1, way.shape)
+        self.assertLess(np.abs(moment.smooth(noisy, 2.5) - way).mean(), 0.6 * np.abs(noisy - way).mean())
+
+    def test_relief(self):
+        """Ein Rumpf wölbt sich in der Mitte, ein dünner Arm weniger, und am Umriss ist die Dicke fast null."""
+        a = np.zeros((90, 60), np.float32)
+        a[10:80, 10:31] = 1
+        a[10:80, 45:50] = 1
+        z = moment.relief(a)
+        self.assertAlmostEqual(z[45, 20], 0.65 * 10.5, delta=1.2)
+        self.assertLess(z[45, 47], 0.5 * z[45, 20])
+        self.assertEqual(float(z[a == 0].max()), 0.0)
+        self.assertLess(z[45, 10], 1.6)
+
+
+class PersonJobTest(unittest.TestCase):
+    """Die Person als Auftrag: Zustand, Fehler, Abbruch und was nach einer Neuberechnung des Raums geschieht."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = self.root = Path(self.tmp.name)
+        (root / "raum.mp4").write_bytes(b"x")
+        (root / "person.mp4").write_bytes(b"y")
+        self.p = pl.Project.create(root, root / "raum.mp4")
+        self.r = pl.Runner(root / "_l.json")
+
+    def run_with(self, build):
+        with mock.patch.object(self.r, "_pruefen", return_value={"kind": "flach"}), mock.patch.object(moment, "build", build):
+            self.assertTrue(self.r.start_person(self.p, self.root / "person.mp4"))
+            self.r.thread.join(10)
+        self.assertFalse(self.r.busy())
+        return self.p.data["person"]
+
+    def test_done(self):
+        def build(room, video, out, run, progress, check):
+            self.assertIs(room, self.p)
+            self.assertEqual(Path(video.data["video"]).name, "person.mp4")
+            progress(0.5, "Ausschneiden")
+            (out / "person.json").write_text("{}", encoding="utf-8")
+            return {"bilder": 3}
+        o = self.run_with(build)
+        self.assertEqual((o["status"], o["result"]), ("done", {"bilder": 3}))
+        self.assertEqual(pl.Project(self.p.dir).data["person"]["status"], "done")
+
+    def test_clear_error(self):
+        def build(*_):
+            raise pl.StepError("In diesem Video bewegt sich niemand.")
+        o = self.run_with(build)
+        self.assertEqual((o["status"], o["detail"]), ("error", "In diesem Video bewegt sich niemand."))
+
+    def test_cancel(self):
+        def build(room, video, out, run, progress, check):
+            self.r.cancel()
+            check()
+        self.assertEqual(self.run_with(build)["status"], "cancelled")
+
+    def test_new_room_gets_its_person_back(self):
+        """Neue Kamerapositionen heißen neue Maße: Die Person wird danach von selbst neu eingesetzt."""
+        self.p.data["person"] = {"status": "done", "video": str(self.root / "person.mp4"), "result": {"bilder": 1}}
+        seen = []
+
+        def step(result):
+            def work(*_):
+                seen.append(self.p.data["person"]["status"])
+                return result
+            return work
+        steps = {"_pruefen": {"kind": "360", "duration": 9}, "_bilder": {}, "_ansichten": {}, "_kamera": {}, "_training": {}}
+        with mock.patch.multiple(self.r, **{k: step(v) for k, v in steps.items()}), mock.patch.object(pl, "units", return_value=0), \
+                mock.patch.object(moment, "build", return_value={"bilder": 7}):
+            self.assertTrue(self.r.start(self.p, "schnell"))
+            self.r.thread.join(10)
+        self.assertEqual(self.p.step("training")["status"], "done")
+        self.assertEqual(set(seen[:5]), {"veraltet"})
+        self.assertEqual((self.p.data["person"]["status"], self.p.data["person"]["result"]), ("done", {"bilder": 7}))
+
+    def test_restart_of_the_app(self):
+        self.p.data["person"] = {"status": "running"}
+        self.p.save()
+        self.assertEqual(pl.Project(self.p.dir).data["person"]["status"], "error")
+
+
 class CaptureTest(unittest.TestCase):
     """Live-Aufnahme: Bilder nur während der Aufnahme speichern, gleiche Größe erzwingen."""
 
@@ -695,6 +909,30 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(e.exception.code, 409)
         self.assertIn("nicht bekannt", json.loads(e.exception.read())["fehler"])
         e.exception.close()
+
+    def post(self, path, body):
+        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read())
+
+    def test_person_needs_a_finished_splat(self):
+        code, body = self.post(f"/api/person/{self.pid}", {"beispiel": True})
+        self.assertEqual(code, 409)
+        self.assertIn("Erst den Splat", body["fehler"])
+
+    def test_person_is_put_aside_not_deleted(self):
+        p = self.app.projects[self.pid]
+        (p.dir / "person").mkdir()
+        (p.dir / "person" / "person.json").write_text("{}", encoding="utf-8")
+        p.data["person"] = {"status": "done"}
+        self.assertEqual(self.post(f"/api/person-weg/{self.pid}", {})[0], 200)
+        self.assertNotIn("person", p.data)
+        self.assertFalse((p.dir / "person").exists())
+        self.assertTrue(list((self.app.DATA / "_papierkorb").glob("*-person-*/person.json")))
 
     def test_files_and_traversal(self):
         self.assertEqual(self.get(f"/dateien/{self.pid}/titelbild.jpg"), (200, b"jpg"))

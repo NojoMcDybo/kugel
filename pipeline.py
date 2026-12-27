@@ -232,6 +232,8 @@ class Project:
             st = data.setdefault("steps", {}).setdefault(s, {"status": "idle"})
             if st.get("status") == "running":  # App wurde während eines Laufs beendet
                 st.update(status="error", detail="Unterbrochen, weil die App beendet wurde.")
+        if (data.get("person") or {}).get("status") == "running":
+            data["person"].update(status="error", detail="Unterbrochen, weil die App beendet wurde.")
 
     @property
     def id(self) -> str:
@@ -303,6 +305,52 @@ class Runner:
         self.thread.start()
         return True
 
+    def start_person(self, project: Project, video: Path) -> bool:
+        """Einen bewegten Menschen aus einem zweiten Video in den fertigen Splat stellen (moment.py)."""
+        if self.busy():
+            return False
+        self.cancel_flag.clear()
+        self.current = project
+        project.data["person"] = {"status": "running", "progress": 0.0, "detail": "startet …", "video": str(video), "started": time.time()}
+        self.thread = threading.Thread(target=self._run_person, args=(project,), daemon=True)
+        self.thread.start()
+        return True
+
+    def _run_person(self, project: Project):
+        import moment  # erst hier: moment.py braucht selbst dieses Modul
+        state, folder = project.data["person"], project.dir / "person"
+
+        def put(**kw):
+            with project.lock:
+                state.update(kw)
+
+        def progress(share: float, text: str):
+            self._check()  # so greift „Abbrechen“ auch mitten im Rechnen
+            gone = time.time() - state["started"]
+            put(progress=round(share, 4), detail=text, eta=round(gone * (1 - share) / share) if share > 0.05 and gone > 3 else state.get("eta"))
+        try:
+            put(status="running", detail="Video prüfen", started=time.time(), progress=0.0, eta=None, result=None)
+            project.save()
+            shutil.rmtree(folder, ignore_errors=True)
+            folder.mkdir()
+            (folder / "projekt.json").write_text(json.dumps({"name": "Person", "video": state["video"], "created": time.time()}), encoding="utf-8")
+            clip = Project(folder)
+            info = self._pruefen(clip, PRESETS[DEFAULT_PRESET], "pruefen")
+            clip.update("pruefen", status="done", result=info)
+            clip.save()
+            log = project.dir / "protokoll.txt"
+            result = moment.build(project, clip, folder, lambda cmd: self._exec(cmd, log=log), progress, self._check)
+            put(status="done", progress=1.0, detail="", eta=0, result=result, finished=time.time(), seconds=round(time.time() - state["started"], 1))
+        except Cancelled:
+            put(status="cancelled", detail="Abgebrochen.", progress=0)
+        except (StepError, FileNotFoundError) as e:
+            put(status="error", detail=str(e))
+        except Exception as e:
+            put(status="error", detail=f"Unerwarteter Fehler: {e}")
+        project.save()
+        self.current = None
+        self.proc = None
+
     def cancel(self):
         self.cancel_flag.set()
         p = self.proc
@@ -342,6 +390,8 @@ class Runner:
         if STEPS.index(s) >= 3:
             parts["features"] = preset["features"]
             parts["overlap"] = preset["overlap"]
+            if kind_of(project) == "360" and not any(p for _, p in preset["views"]):
+                parts["brennweite"] = "fest"  # davor verzog COLMAP hier die Höhe des Raums, siehe fixed_optics
             if preset.get("mapper"):
                 parts["mapper"] = preset["mapper"]
         if STEPS.index(s) >= 4:
@@ -362,6 +412,8 @@ class Runner:
             for later in STEPS[STEPS.index(s) + 1:]:  # alles danach ist veraltet
                 if project.step(later).get("status") != "idle":
                     project.update(later, status="idle", progress=0, detail="", result=None, key=None)
+            if s != "training" and project.data.get("person"):  # der Raum bekommt andere Maße, die Person muss neu hinein
+                project.data["person"].update(status="veraltet", detail="", result=None)
             t0 = time.time()
             project.update(s, status="running", progress=0.0, detail="startet …", started=t0, result=None,
                            eta=self.estimate(project, preset_key).get(s))
@@ -394,6 +446,8 @@ class Runner:
                 set_section(project, 1, 1 + SECTION)  # über das ganze Video verteilt lägen die Bilder zu weit auseinander
                 project.save()
             self._learn(s, sec, units(s, preset, used_info(project), project.data["steps"]))
+        if (project.data.get("person") or {}).get("status") == "veraltet" and project.step("training").get("status") == "done":
+            self._run_person(project)
         self.current = None
         self.proc = None
 
@@ -879,6 +933,9 @@ class Runner:
         inc_cmd = [colmap, "mapper", "--database_path", str(db), "--image_path", str(root / "images"),
                    "--output_path", str(sparse)]
         # 360: global (schnell, das Rig hält ihn stabil); Handy: schrittweise. Der andere ist jeweils der Rückfall.
+        if not flat:
+            global_cmd += fixed_optics("GlobalMapper", kind_of(project))
+            inc_cmd += fixed_optics("Mapper", kind_of(project))
         first, second = (inc_cmd, global_cmd) if preset.get("mapper") == "inkrementell" else (global_cmd, inc_cmd)
         code = self._exec(first, on_map, log=log)
         model = self._largest_model(sparse)
@@ -1091,6 +1148,25 @@ class Runner:
 # Vorzeichen der Drehungen zwischen ffmpeg v360 und COLMAP; per Test mit dem Beispielraum bestimmt.
 YAW_SIGN = 1.0
 PITCH_SIGN = 1.0
+
+
+def stretched(project: Project) -> bool:
+    """Stammt der Raum aus der Zeit vor fixed_optics und ist in der Höhe verzerrt? Dann fände eine zweite Kamera ihren Platz nicht."""
+    path = project.dir / "colmap" / "txt" / "cameras.txt"
+    if kind_of(project) != "360" or not path.exists():
+        return False
+    cams = [l.split() for l in path.read_text(encoding="utf-8").splitlines() if l.strip() and not l.startswith("#")]
+    return any(c[1] == "PINHOLE" and abs(float(c[4]) / float(c[5]) - 1) > 0.03 for c in cams)
+
+
+def fixed_optics(mapper: str, kind: str) -> list[str]:
+    """Bei 360° sind Brennweite und Winkel der Ansichten bekannt, wir haben sie ja selbst ausgeschnitten.
+    COLMAP darf sie nicht nachstellen: Blicken alle Ansichten waagerecht („Schnell“ und „Ausgewogen“), merkt es nicht, wenn es die
+    senkrechte Brennweite verstellt, und der Beispielraum wurde so 1,5-mal zu hoch."""
+    out = [f"--{mapper}.ba_refine_focal_length", "0"]
+    if kind == "360":  # bei der Rohdatei bleibt der Versatz der beiden Linsen frei, die Vermessung hat kleine Fehler
+        out += [f"--{mapper}.refine_sensor_from_rig" if mapper == "GlobalMapper" else f"--{mapper}.ba_refine_sensor_from_rig", "0"]
+    return out
 
 
 def tonemap(hdr) -> str:

@@ -2,6 +2,7 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { SparkRenderer, SplatMesh, dyno } from "spark";
+import { schattenModifier } from "/web/person.js";
 
 // Tasten beim freien Fliegen: rechts, hoch, zurück
 const FLUG = { KeyW: [0, 0, -1], KeyS: [0, 0, 1], KeyA: [-1, 0, 0], KeyD: [1, 0, 0], KeyE: [0, 1, 0], KeyQ: [0, -1, 0] };
@@ -71,6 +72,8 @@ export class Viewer {
     this.onTempo = null;
     this.tempo = 1; // vom Mausrad, bleibt bis zum Neuladen
     this.nebel = dyno.dynoFloat(0.5);
+    this.schatten = { ort: dyno.dynoVec3(new THREE.Vector3()), oben: dyno.dynoVec3(new THREE.Vector3(0, -1, 0)), weite: dyno.dynoFloat(1), kraft: dyno.dynoFloat(0) };
+    this.person = null; // bewegte Person im Splat (person.js)
     new ResizeObserver(() => this.resize()).observe(this.host);
     this.controls.addEventListener("start", () => this.stopFlight());
     this.renderer.setAnimationLoop((t) => this.frame(t));
@@ -133,7 +136,33 @@ export class Viewer {
     this.splat?.updateVersion();
   }
 
+  /** Bewegte Person in den Splat stellen (null: wieder herausnehmen). */
+  setPerson(person) {
+    if (this.person) { this.world.remove(this.person.mesh); this.person.dispose(); }
+    this.person = person;
+    this.schatten.kraft.value = 0;
+    if (person) { person.schatten = this.schatten; this.world.add(person.mesh); }
+    this.splat?.updateVersion();
+  }
+
+  /** Dort stehen, wo die Kamera beim Filmen der Person stand. */
+  fitPerson() {
+    if (!this.person) return;
+    this.stopFly();
+    this.stopFlight();
+    const { ort, mitte, weite, hoch } = this.person.view();
+    this.world.localToWorld(ort); this.world.localToWorld(mitte);
+    this.camera.position.copy(ort);
+    // Der ganze Weg der Person passt ins Bild, und zwar in den Teil, den die Leisten oben und unten frei lassen
+    const fern = ort.distanceTo(mitte), halb = Math.max(0.6 * weite / this.camera.aspect, 0.8 * hoch);
+    this.camera.fov = Math.min(85, Math.max(45, 2 * Math.atan(halb / fern) * 180 / Math.PI));
+    this.controls.target.copy(mitte).setY(mitte.y - 0.2 * fern * Math.tan(this.camera.fov * Math.PI / 360));
+    this.camera.updateProjectionMatrix();
+    this.controls.update();
+  }
+
   clear(keepSplat = false) {
+    if (!keepSplat) this.setPerson(null);
     this.stopFly();
     this.stopFlight();
     for (const obj of [...this.content.children]) {
@@ -192,8 +221,8 @@ export class Viewer {
     const bytes = new Uint8Array(got);
     let o = 0;
     for (const c of chunks) { bytes.set(c, o); o += c.length; }
-    const mesh = new SplatMesh({ fileBytes: bytes.buffer, fileName: "splat.ply",
-      objectModifier: this.weg ? nebelModifier(this.nebel, dyno.dynoFloat(this.weit), this.weg, this.blick, this.cos) : undefined });
+    const mesh = new SplatMesh({ fileBytes: bytes.buffer, fileName: "splat.ply", objectModifiers: [
+      ...(this.weg ? [nebelModifier(this.nebel, dyno.dynoFloat(this.weit), this.weg, this.blick, this.cos)] : []), schattenModifier(this.schatten)] });
     await mesh.initialized;
     if (signal?.aborted) { mesh.dispose?.(); return; } // inzwischen ist etwas anderes zu sehen
     const first = !this.splat;
@@ -387,6 +416,7 @@ export class Viewer {
   frame(t) {
     const dt = Math.min(0.1, (t - (this.last ?? t)) / 1000);
     this.last = t;
+    if (this.person?.tick(dt, this.camera, this.world)) this.splat?.updateVersion(); // der Schatten wandert mit
     if (this.fly) {
       this.moveFly(dt);
     } else if (this.flight) {

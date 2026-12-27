@@ -148,11 +148,11 @@ def in_view(masks: np.ndarray, xm: np.ndarray, ym: np.ndarray, h: int):
         yield seen & ~m[y, x]
 
 
-def png(mask_visible: np.ndarray) -> bytes:
-    """Graustufen-PNG: weiß = nutzen, schwarz = ausblenden."""
-    h, w = mask_visible.shape
+def png(image: np.ndarray) -> bytes:
+    """Graustufen-PNG aus uint8, oder aus einer Maske: weiß = nutzen, schwarz = ausblenden."""
+    h, w = image.shape
     rows = np.zeros((h, w + 1), np.uint8)
-    rows[:, 1:] = mask_visible * np.uint8(255)
+    rows[:, 1:] = image * np.uint8(255) if image.dtype == bool else image
 
     def part(name, data):
         return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))

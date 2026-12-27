@@ -1,10 +1,11 @@
 // Kugel – Oberfläche. Liest alle 600 ms den Zustand vom lokalen Server und zeichnet nur, was sich geändert hat.
 import { Viewer } from "/web/viewer.js";
+import { Person } from "/web/person.js";
 import { CaptureView } from "/web/capture.js";
 
 const $ = (s, el = document) => el.querySelector(s);
 const STEPS = ["pruefen", "bilder", "ansichten", "kamera", "training"];
-const LABEL = { pruefen: "Video", bilder: "Bilder", ansichten: "Ansichten", kamera: "Kamerapositionen", training: "Splat" };
+const LABEL = { pruefen: "Video", bilder: "Bilder", ansichten: "Ansichten", kamera: "Kamerapositionen", training: "Splat", person: "Person" };
 const ABOUT_FLAT = {
   pruefen: "Liest das Video: Auflösung, Bildrate, Drehung und ob es HDR ist (iPhones filmen meist in HDR).",
   ansichten: "Bringt die ausgewählten Bilder auf die Arbeitsgröße der gewählten Qualität.",
@@ -167,7 +168,9 @@ function renderQuality(p) {
   go.classList.toggle("stop", mine);
   go.disabled = (!mine && (st.z.busy || missing)) || (!mine && e.gesamt < 1);
   const anyDone = STEPS.slice(1).some((k) => p.steps[k].status === "done");
-  go.textContent = mine ? "Abbrechen" : st.z.busy ? "Andere Aufnahme rechnet" : e.gesamt < 1 ? "Fertig in dieser Qualität" : anyDone ? "Weiterbauen" : "Splat bauen";
+  const person = p.person?.status === "running"; // hat ihren eigenen Knopf zum Abbrechen
+  if (person) { go.classList.remove("stop"); go.disabled = true; }
+  go.textContent = person ? "Person wird eingesetzt" : mine ? "Abbrechen" : st.z.busy ? "Andere Aufnahme rechnet" : e.gesamt < 1 ? "Fertig in dieser Qualität" : anyDone ? "Weiterbauen" : "Splat bauen";
 }
 
 function stepSub(s, k) {
@@ -264,7 +267,7 @@ function renderView(p) {
   const k = st.step, s = p.steps[k];
   const resKey = JSON.stringify([p.id, k, s.status, s.finished || 0, s.preview || "", k === "pruefen" ? p.abschnitt : 0]);
   view.classList.toggle("dim", s.status === "running" && !!s.result);
-  if (resKey === st.viewKey) { updateBusy(view, s); if (k === "training") splatInfo(s, s.result || {}); return; }
+  if (resKey === st.viewKey) { updateBusy(view, s); if (k === "training") { splatInfo(s, s.result || {}); personCard(p); } return; }
   st.viewKey = resKey;
   if (st.loading && !(k === "training" && st.loading.id === p.id)) st.loading.stop.abort(); // sonst erscheint er später am falschen Ort
   const full = k === "kamera" || k === "training";
@@ -325,8 +328,8 @@ function renderView(p) {
   }
 }
 
-const FLY_KEYS = [["W A S D", "fliegen"], ["Maus", "umsehen"], ["E Q", "hoch, runter"], ["Shift", "schneller"], ["Mausrad", "Tempo"], ["Esc", "beenden"]]
-  .map(([k, t]) => `<span><kbd>${k}</kbd>${t}</span>`).join("");
+const FLY_KEYS = [["W A S D", "fliegen"], ["Maus", "umsehen"], ["E Q", "hoch, runter"], ["Shift", "schneller"], ["Mausrad", "Tempo"], ["Leertaste", "Person anhalten"], ["Esc", "beenden"]]
+  .map(([k, t]) => `<span${k === "Leertaste" ? ' class="only-person"' : ""}><kbd>${k}</kbd>${t}</span>`).join("");
 /** Kurzer Hinweis unten im Bild während des Fliegens. */
 function flyHint(html, ms) {
   const el = $("#fly-hint");
@@ -341,6 +344,7 @@ function viewer() {
     st.viewer = new Viewer();
     st.viewer.onFlight = (on) => $("#fly")?.classList.toggle("on", on);
     st.viewer.onFly = (on) => {
+      $("#stage").classList.toggle("with-person", !!st.viewer.person);
       $("#stage").classList.toggle("flying", on); // Karten ausblenden, damit das ganze Bild frei ist
       if (on) { document.activeElement?.blur(); flyHint(FLY_KEYS, 7000); } else $("#fly-hint").hidden = true;
     };
@@ -408,18 +412,21 @@ async function showSplat(p, s, r) {
   const file = live ? `splat/${s.preview}` : r.file;
   const key = `${p.id}:${file}:${s.finished || ""}`;
   if (!view.querySelector(".canvas-host") || !$("#vt")) {
-    view.innerHTML = `<div class="overlay-info n-liquid panel" id="splat-info"></div>
+    view.innerHTML = `<div class="infos"><div class="overlay-info n-liquid panel" id="splat-info"></div><div class="overlay-info n-liquid panel" id="person-card" hidden></div></div>
+      <div class="play n-liquid panel" id="play" hidden></div>
       <div class="viewer-tools n-liquid panel" id="vt">
         <button class="n-btn" id="fly"><svg data-icon="play"></svg>Kamerafahrt</button>
         <button class="n-btn" id="free" title="Mit W A S D und der Maus durch den Splat fliegen"><svg data-icon="move"></svg>Fliegen</button>
         <button class="n-btn" id="overview" title="Zurück zur Startansicht"><svg data-icon="refresh"></svg>Startansicht</button>
+        <button class="n-btn" id="person" title="Jemanden, der sich bewegt, in den Splat stellen"><svg data-icon="user"></svg>Person</button>
         <label class="nebel" title="Links: Schlieren ausblenden. Mitte: wie trainiert. Rechts: Nebel als Stil."><span>Sauber</span><input type="range" id="nebel" min="0" max="1" step="0.01" aria-label="Sauber bis Nebel"><span>Nebel</span></label>
         <button class="n-btn" id="open-folder" title="Datei zeigen" aria-label="Datei zeigen"><svg data-icon="folder"></svg></button>
       </div>`;
     hydrateIcons(view);
     $("#fly").onclick = () => (st.viewer.flight ? st.viewer.stopFlight() : st.viewer.playFlight());
     $("#free").onclick = () => st.viewer.startFly();
-    $("#overview").onclick = () => st.viewer.fit();
+    $("#overview").onclick = () => (st.viewer.person ? st.viewer.fitPerson() : st.viewer.fit());
+    $("#person").onclick = () => { st.personOpen = !st.personOpen; personCard(st.p); };
     const fog = $("#nebel");
     fog.value = localStorage.getItem("kugel.nebel") ?? "0.5";
     fog.oninput = () => {
@@ -435,6 +442,7 @@ async function showSplat(p, s, r) {
     st.splatKey = "";
   }
   splatInfo(s, r);
+  personCard(p);
   if (key === st.splatKey) return;
   if (st.loading?.id === p.id && !st.loading.stop.signal.aborted) { st.loading.next = [p, s, r]; return; } // erst den laufenden zeigen
   st.loading?.stop.abort();
@@ -455,6 +463,8 @@ async function showSplat(p, s, r) {
       $(".how", card).textContent = `${nf.format(Math.round(got / 1e5) / 10)} MB${f ? ` · ${Math.round(f * 100)} %` : ""}`;
       $(".track i", card).style.width = `${f * 100}%`;
     }, { signal });
+    st.personKey = "";
+    personCard(st.p);
   } catch (e) {
     if (!signal.aborted) {
       toast(`Splat ließ sich nicht laden: ${e.message}`);
@@ -465,6 +475,85 @@ async function showSplat(p, s, r) {
     if (st.loading === job) st.loading = null;
   }
   if (job.next && !signal.aborted) showSplat(...job.next);
+}
+
+// ---------- Bewegte Person ----------
+/** Karte links: erklären, was man filmen muss, Fortschritt, Fehler. Ist die Person da, reicht die Leiste unten. */
+function personCard(p) {
+  const card = $("#person-card");
+  if (!card || !p) return;
+  const o = p.person, running = o?.status === "running", done = o?.status === "done" && p.steps.training.status === "done";
+  $("#person").hidden = p.steps.training.status !== "done";
+  $("#person").classList.toggle("on", !!st.personOpen || running);
+  if (done) loadPerson(p); else if (st.viewer?.person || st.personKey) { st.personKey = ""; st.viewer?.setPerson(null); $("#play").hidden = true; }
+  const open = running || (p.steps.training.status === "done" && (st.personOpen || ["error", "veraltet"].includes(o?.status)));
+  card.hidden = !open;
+  if (!open) return;
+  const other = (st.z.busy && !running) || p.verzerrt;
+  const html = running ? `<div class="big">Person wird eingesetzt</div><div class="small how"></div><div class="track"><i></i></div>
+      <div class="row"><button class="n-btn" data-do="stop">Abbrechen</button></div>`
+    : `<div class="big">Bewegte Person</div>
+      ${o?.status === "error" ? `<div class="small warn">${esc(o.detail)}</div>` : o?.status === "veraltet" ? `<div class="small warn">Der Raum wurde neu berechnet. Sobald der Splat fertig ist, setzt Kugel die Person wieder ein.</div>` : ""}
+      ${p.verzerrt ? `<div class="small warn">Dieser Raum ist mit einer älteren Fassung von Kugel berechnet und zu hoch geraten. Klick einmal rechts auf „Weiterbauen“, dann passt die Person hinein.</div>` : ""}
+      <div class="small">Stell die Kamera am selben Ort auf ein Stativ und filme bis zu 20 Sekunden, wie sich jemand davor bewegt. Die Füße müssen im Bild sein, und Licht und Möbel bleiben, wie sie waren.</div>
+      ${done ? `<div class="small">Drin ist: ${esc(o.video.split(/[\\/]/).pop())} · ${nf.format(o.result.dauer)} s</div>` : ""}
+      <div class="row"><button class="n-btn primary" data-do="pick"${other ? " disabled" : ""}>${done ? "Anderes Video" : "Video auswählen"}</button>
+        ${st.z.figur_beispiel && /^beispielraum/i.test(p.video.split(/[\\/]/).pop()) && !done ? `<button class="n-btn" data-do="example"${other ? " disabled" : ""}>Beispiel</button>` : ""}
+        ${o ? `<button class="n-btn" data-do="remove">Entfernen</button>` : ""}</div>`;
+  if (card.dataset.h !== html) {
+    card.innerHTML = html;
+    card.dataset.h = html;
+    const url = `/api/person/${encodeURIComponent(p.id)}`;
+    const start = async (body) => { try { const r = await api(url, body); if (!r.abgebrochen) await refresh(); } catch (e) { toast(e.message); } };
+    const act = { stop: () => api("/api/abbrechen", {}), pick: () => start({}), example: () => start({ beispiel: true }),
+      remove: async () => { try { await api(`/api/person-weg/${encodeURIComponent(p.id)}`, {}); st.personOpen = false; await refresh(); } catch (e) { toast(e.message); } } };
+    card.querySelectorAll("[data-do]").forEach((b) => { b.onclick = act[b.dataset.do]; });
+  }
+  if (running) {
+    st.personOpen = false;
+    $(".how", card).textContent = `${o.detail || ""}${o.eta != null ? ` · ${rest(o.eta)}` : ""}`;
+    $(".track i", card).style.width = `${(o.progress || 0) * 100}%`;
+  }
+}
+
+async function loadPerson(p) {
+  const key = `${p.id}:${p.person.finished}`;
+  if (st.personKey === key || !st.viewer?.splat || st.splatId !== p.id) return;
+  st.personKey = key;
+  try {
+    const v = p.person.finished;
+    const [data, bytes] = await Promise.all([fetch(fileUrl("person/person.json", v)).then((r) => r.json()),
+      fetch(fileUrl("person/person.bin", v)).then((r) => r.arrayBuffer())]);
+    if (st.personKey !== key) return; // inzwischen etwas anderes geöffnet
+    const person = new Person(data, new Uint8Array(bytes));
+    st.viewer.setPerson(person);
+    st.viewer.fitPerson();
+    playBar(person);
+  } catch (e) { toast(`Die Person ließ sich nicht laden: ${e.message}`); }
+}
+
+/** Leiste zum Abspielen: Pause, Zeit ziehen, Zeitlupe. */
+function playBar(person) {
+  const bar = $("#play");
+  bar.hidden = false;
+  bar.innerHTML = `<button class="n-ico" id="pp" title="Abspielen oder anhalten (Leertaste)" aria-label="Abspielen oder anhalten"></button>
+    <input type="range" id="zeit" min="0" max="${person.dauer}" step="0.001" value="0" aria-label="Zeitpunkt">
+    <span class="t" id="zeit-t"></span>
+    <button class="n-btn" id="tempo" title="Geschwindigkeit wechseln"></button>`;
+  const pp = $("#pp"), slider = $("#zeit"), text = $("#zeit-t"), tempo = $("#tempo");
+  const names = { 1: "1×", 0.5: "½×", 0.25: "¼×" };
+  const draw = () => { pp.innerHTML = icon(person.laeuft ? "pause" : "play"); tempo.textContent = names[person.tempo]; tempo.classList.toggle("on", person.tempo < 1); };
+  st.togglePlay = () => { person.laeuft = !person.laeuft; draw(); };
+  pp.onclick = st.togglePlay;
+  tempo.onclick = () => { person.tempo = { 1: 0.5, 0.5: 0.25, 0.25: 1 }[person.tempo]; draw(); };
+  slider.oninput = () => { person.laeuft = false; person.spule(+slider.value); draw(); };
+  person.onTime = (t) => {
+    if (document.activeElement !== slider || person.laeuft) slider.value = t;
+    slider.style.setProperty("--at", `${(t / person.dauer) * 100}%`);
+    const s = `${nf.format(Math.floor(t * 10) / 10)} s`;
+    if (text.textContent !== s) text.textContent = s;
+  };
+  draw();
 }
 
 function renderEmpty() {
@@ -483,7 +572,7 @@ function renderEmpty() {
 
 // ---------- Aktionen ----------
 async function select(id) {
-  if (id !== st.id) { st.manual = false; st.viewKey = ""; st.splatKey = ""; }
+  if (id !== st.id) { st.personOpen = false; st.manual = false; st.viewKey = ""; st.splatKey = ""; }
   st.id = id;
   localStorage.setItem("kugel.id", id || "");
   await refresh();
@@ -532,6 +621,13 @@ async function refresh() {
 }
 
 function wire() {
+  addEventListener("keydown", (e) => { // Leertaste: Person anhalten, auch im Flug
+    if (e.code !== "Space" || e.repeat || !st.viewer?.person || !st.viewer.host.isConnected) return;
+    if (e.target.isContentEditable || e.target.matches?.("textarea, select, input:not([type=range])")) return;
+    e.preventDefault();
+    if (e.target.matches?.("button")) e.target.blur(); // sonst drückt die Leertaste den Knopf gleich mit
+    st.togglePlay?.();
+  });
   $("#add").onclick = addVideo;
   $("#example").onclick = () => addExample("360");
   $("#example-flat").onclick = () => addExample("flach");

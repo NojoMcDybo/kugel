@@ -9,6 +9,9 @@ und als Beispiel in der App, solange keine eigene Aufnahme da ist.
 
     .venv\\Scripts\\python demo_scene.py beispiel/VID_20260101_120000_00_001.insv --insv --breite 1920
 
+    .venv\\Scripts\\python demo_scene.py beispiel/turnen.mp4 --figur --flach --sekunden 7 --fps 25 --breite 1920
+
+Mit --figur steht die Kamera fest, und eine Figur läuft an, macht einen Salto und geht zurück (Testfall für moment.py).
 Mit --insv entstehen zwei Dateien wie von der Insta360 (je Linse ein Fischaugenbild, Vermessung am Dateiende). Die
 Linsen sitzen wie in echt ein Stück auseinander; --breite ist die Breite beider Bilder zusammen.
 Mit --flach entsteht stattdessen ein normales Handyvideo (16:9, 65° Blickwinkel), das beim Gehen hin und her schwenkt.
@@ -26,6 +29,7 @@ import sys
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # wir verteilen selbst auf die Kerne; muss vor numpy stehen
 import numpy as np
 
 import insv
@@ -203,6 +207,157 @@ def path(t):
     return np.array([x, 1.6 + 0.04 * np.sin(6 * a), z]), float(np.arctan2(dx, dz))
 
 
+# --- Figur, die sich vor einer festen Kamera bewegt ---------------------------------------------------------------
+STAND = np.array([-1.6, 1.4, 2.75])  # Standort der festen Kamera
+STAND_YAW, STAND_PITCH = float(np.arctan2(1.0, -3.9)), -0.07
+SKIN, SHIRT, TROUSERS, SHOES = (0.72, 0.50, 0.38), (0.80, 0.16, 0.12), (0.10, 0.13, 0.30), (0.85, 0.85, 0.80)
+
+
+def motion(t):
+    """Ablauf (Sekunden): stehen, anlaufen, Salto vorwärts, landen, stehen, zurückgehen.
+    Liefert Ort am Boden (x, z), Höhe über dem Boden, Blickrichtung, Drehung im Salto, Anhocken 0..1, Schrittphase, Arme 0..1."""
+    def part(a, b):
+        return float(np.clip((t - a) / (b - a), 0, 1))
+    def soft(q):
+        return q * q * (3 - 2 * q)
+    run, jump, back = part(0.8, 2.0), part(2.0, 2.7), part(4.2, 6.5)
+    x = -2.0 + 1.4 * run ** 1.5 + 1.0 * jump + 0.1 * soft(part(2.7, 3.0)) - 2.0 * soft(back)
+    z = -1.2 + 0.6 * soft(back)
+    air = 9.81 * 0.7 ** 2 / 2 * jump * (1 - jump)
+    crouch = 0.9 * np.sin(np.pi * jump) ** 0.7 if 0 < jump < 1 else 0.35 * np.sin(np.pi * part(2.7, 3.2))
+    phase = 9 * run ** 1.3 if run < 1 else 7 * back
+    swing = (0 < run < 1) or (0 < back < 1)
+    heading = np.pi / 2 + np.pi * soft(part(3.9, 4.2)) + (0.29 if back else 0)
+    return x, z, air, heading, 2 * np.pi * soft(jump), crouch, phase * np.pi if swing else 0.0, soft(part(3.2, 3.6)) - soft(part(3.8, 4.1))
+
+
+def body(t):
+    """Die Figur als Kapseln (Anfang, Ende, Radius, Farbe) in Weltkoordinaten, dazu die Hüfte."""
+    x, z, air, heading, spin, crouch, phase, arms = motion(t)
+    ahead, side = np.array([np.sin(heading), 0, np.cos(heading)]), np.array([np.cos(heading), 0, -np.sin(heading)])
+    up = np.array([0.0, 1.0, 0.0])
+    middle = np.array([x, air + 0.95 - 0.28 * crouch * (air == 0), z])
+    c, s = np.cos(spin), np.sin(spin)
+
+    def at(f, u, r=0.0):  # vorne, oben, rechts; gedreht um die Hüfte
+        return middle + ahead * (f * c + u * s) + up * (u * c - f * s) + side * r
+    lean = 0.12 * bool(phase) + 0.5 * crouch
+    neck = (0.5 * np.sin(lean), 0.5 * np.cos(lean))
+    head = (neck[0] + 0.19 * np.sin(1.3 * lean), neck[1] + 0.19 * np.cos(1.3 * lean))
+    parts = [(at(0, 0.02), at(*neck), 0.135, SHIRT), (at(*head), at(*head), 0.115, SKIN)]
+    for k in (-1, 1):
+        a = 0.55 * np.sin(phase + (k > 0) * np.pi) * bool(phase) + 1.5 * crouch
+        bend = 0.5 * max(0.0, np.cos(phase + (k > 0) * np.pi)) * bool(phase) + 2.3 * crouch
+        knee = (0.43 * np.sin(a), -0.43 * np.cos(a))
+        foot = (knee[0] + 0.43 * np.sin(a - bend), knee[1] - 0.43 * np.cos(a - bend))
+        parts += [(at(0, 0, 0.09 * k), at(*knee, 0.09 * k), 0.08, TROUSERS), (at(*knee, 0.09 * k), at(*foot, 0.09 * k), 0.06, TROUSERS),
+                  (at(*foot, 0.09 * k), at(foot[0] + 0.14, foot[1], 0.09 * k), 0.05, SHOES)]
+        b = -0.6 * np.sin(phase + (k > 0) * np.pi) * bool(phase) + 1.1 * crouch + 2.9 * arms
+        shoulder = (neck[0] * 0.92, neck[1] * 0.92)
+        elbow = (shoulder[0] + 0.28 * np.sin(b), shoulder[1] - 0.28 * np.cos(b))
+        hand = (elbow[0] + 0.27 * np.sin(b + 0.5), elbow[1] - 0.27 * np.cos(b + 0.5))
+        parts += [(at(*shoulder, 0.19 * k), at(*elbow, 0.22 * k), 0.05, SHIRT), (at(*elbow, 0.22 * k), at(*hand, 0.21 * k), 0.042, SKIN)]
+    low = min(p[1] - r for a, b, r, _ in parts for p in (a, b))
+    shift = up * ((0.0 if air == 0 else max(low, 0.02)) - low)  # Füße auf den Boden, solange die Figur nicht springt
+    return [(a + shift, b + shift, r, col) for a, b, r, col in parts], middle + shift
+
+
+def add_body(img, eye, d, t):
+    """Die Figur samt weichem Schatten auf dem Boden in ein fertiges Bild malen. img: H x W x 3 (0..255)."""
+    parts, middle = body(t)
+    flat, best = np.array(img).reshape(-1, 3), np.full(len(d), np.inf)
+    to = middle - eye
+    look = np.nonzero(d @ (to / np.linalg.norm(to)) > np.cos(np.arctan(1.5 / np.linalg.norm(to))))[0]
+    floor = look[(d[look, 1] < -0.02)]
+    ground = eye + d[floor] * (-eye[1] / d[floor, 1])[:, None]
+    r2 = (ground[:, 0] - middle[0]) ** 2 + (ground[:, 2] - middle[2]) ** 2
+    flat[floor] *= (1 - 0.38 * np.exp(-r2 / 0.09) / (1 + 2 * max(0, middle[1] - 0.95)))[:, None]
+    around = look
+    for a, b, r, colour in parts:
+        to = (a + b) / 2 - eye  # nur Strahlen, die in die Nähe dieses Körperteils zeigen
+        dist = np.linalg.norm(to)
+        look = around[d[around] @ (to / dist) > np.cos(np.arctan(1.1 * (np.linalg.norm(b - a) / 2 + r) / dist))]
+        v = d[look]
+        ba, oa = b - a, eye - a
+        bb, bo, oo, bd, do = ba @ ba, ba @ oa, oa @ oa, v @ ba, v @ oa
+        with np.errstate(divide="ignore", invalid="ignore"):
+            qa, qb, qc = bb - bd ** 2, bb * do - bo * bd, bb * oo - bo ** 2 - r * r * bb
+            h = qb ** 2 - qa * qc
+            s = (-qb - np.sqrt(h)) / qa
+            y = bo + s * bd
+            hit = np.where((h >= 0) & (y > 0) & (y < bb), s, np.inf)
+        for end in (oa, eye - b):
+            q = v @ end
+            h = q * q - (end @ end - r * r)
+            hit = np.minimum(hit, np.where(h >= 0, -q - np.sqrt(np.maximum(h, 0)), np.inf))
+        won = hit < best[look]
+        i = look[won]
+        best[i] = hit[won]
+        p = eye + d[i] * hit[won][:, None]
+        along = np.clip((p - a) @ ba / max(bb, 1e-9), 0, 1)
+        normal = (p - a - along[:, None] * ba) / r
+        light = 0.62 + 0.38 * np.clip(normal @ np.array([0.35, 0.85, 0.39]), -0.4, 1)
+        stripes = 1 - 0.35 * (np.floor(along * 6) % 2) * (colour == SHIRT)
+        flat[i] = (np.clip(np.array(colour) * (light * stripes)[:, None], 0, 1) ** (1 / 2.2)) * 255
+    return flat.reshape(img.shape), np.isfinite(best).reshape(img.shape[:2])
+
+
+_loaded = {}  # je Prozess: Hintergrund, Strahlen und ein Vorrat Rauschen
+
+
+def _figure_frame(job):
+    k, t, back, rays, eye = job
+    if _loaded.get("von") != back:
+        img, d = np.load(back).astype(np.float32), np.load(rays)
+        noise = np.random.default_rng(1).normal(0, 2.0, (img.shape[0] + 97, *img.shape[1:])).astype(np.float32)
+        _loaded.update(von=back, bild=img, strahlen=d, rauschen=noise)
+    img, _ = add_body(_loaded["bild"], eye, _loaded["strahlen"], t)
+    # Rauschen und leicht schwankende Belichtung wie bei einer echten Kamera
+    noise = np.roll(_loaded["rauschen"][k * 31 % 97:][:len(img)], k * 57, axis=1)
+    return np.clip(img * (1 + 0.012 * np.sin(k / 9)) + noise, 0, 255).astype(np.uint8).tobytes()
+
+
+def figure_files(out: Path, n: int, fps: int, width: int, flat: bool, raw: bool) -> int:
+    """Feste Kamera (Handy, 360° oder Rohdatei) und bewegte Figur. Die Wahrheit nennt je Bild den Ort der Hüfte."""
+    import tempfile
+    code = 0
+    with tempfile.TemporaryDirectory() as tmp, ProcessPoolExecutor(max(1, (os.cpu_count() or 2) // 2)) as pool:
+        for i in range(2 if raw else 1):
+            eye, target, mask = STAND, out, None
+            if raw:
+                lens = insv.parse_offset(OFFSET)[i]
+                target, eye = (out, insv.second_file(out))[i], STAND + rig_to_world(lens.pos, STAND_YAW)
+                d, mask = rays_fisheye(lens, STAND_YAW, width)
+                w = h = width
+            elif flat:
+                (d, h), w = rays_pinhole(STAND_YAW, STAND_PITCH, width), width
+            else:
+                (d, h), w = rays_equirect(STAND_YAW, width), width
+            back = render(eye, STAND_YAW, w, rays=(d, h))
+            if mask is not None:
+                back = back * mask[..., None]
+            np.save(Path(tmp) / f"b{i}.npy", back)
+            np.save(Path(tmp) / f"d{i}.npy", d)
+            enc = subprocess.Popen(
+                [tool("ffmpeg"), "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps),
+                 "-i", "-", "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-f", "mp4", str(target)], stdin=subprocess.PIPE)
+            jobs = [(k, k / fps, str(Path(tmp) / f"b{i}.npy"), str(Path(tmp) / f"d{i}.npy"), eye) for k in range(n)]
+            for k, img in enumerate(pool.map(_figure_frame, jobs)):
+                enc.stdin.write(img)
+                print(f"\rBild {k + 1}/{n}", end="", flush=True)
+            enc.stdin.close()
+            code |= enc.wait()
+            if raw:
+                with open(target, "ab") as fh:
+                    fh.write(trailer(OFFSET))
+            print()
+    truth = [{"bild": k, "zeit": k / fps, "huefte": body(k / fps)[1].round(4).tolist()} for k in range(n)]
+    out.with_suffix(".wahrheit.json").write_text(json.dumps({"fps": fps, "flach": flat, "kamera": STAND.tolist(),
+        "blickrichtung": STAND_YAW, "neigung": STAND_PITCH if flat else 0.0, "brennweite": round(float(focal(width)), 2) if flat else None,
+        "bilder": truth}, indent=1), encoding="utf-8")
+    return 1 if code else 0
+
+
 def _fisheye_frame(job):
     i, t, width = job
     lens = insv.parse_offset(OFFSET)[i]
@@ -248,10 +403,13 @@ def main(argv=None):
     ap.add_argument("--breite", type=int, default=2048)
     ap.add_argument("--flach", action="store_true", help="normales Handyvideo statt 360°")
     ap.add_argument("--insv", action="store_true", help="Rohdatei wie von der Insta360, zwei Linsen in zwei Dateien")
+    ap.add_argument("--figur", action="store_true", help="feste Kamera, davor bewegt sich eine Figur")
     a = ap.parse_args(argv)
     out = Path(a.ziel)
     out.parent.mkdir(parents=True, exist_ok=True)
     n = int(a.sekunden * a.fps)
+    if a.figur:
+        return figure_files(out, n, a.fps, a.breite // 2 if a.insv else a.breite, a.flach, a.insv)
     if a.insv:
         return insv_files(out, n, a.fps, a.breite // 2)
     h = a.breite * 9 // 16 if a.flach else a.breite // 2
